@@ -5,6 +5,12 @@ import { existsSync } from 'fs';
 // Load environment variables from .env file
 function loadEnv() {
   const envPath = resolve(process.cwd(), '.env');
+  // Capture presence before dotenv runs so production logs identify the source,
+  // without logging credentials or the contents of the environment file.
+  const googleKeys = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'] as const;
+  const injectedGoogleKeys = new Set(
+    googleKeys.filter(key => process.env[key] !== undefined)
+  );
   
   if (existsSync(envPath)) {
     const result = dotenv.config({ path: envPath });
@@ -17,6 +23,17 @@ function loadEnv() {
   } else {
     console.warn('⚠️ No .env file found, using default environment variables');
   }
+
+  console.log('[Google OAuth config diagnostic v1]');
+  for (const key of googleKeys) {
+    const source = injectedGoogleKeys.has(key)
+      ? 'runtime environment (before dotenv)'
+      : process.env[key] !== undefined ? '.env fallback' : 'missing';
+    console.log(`[Google OAuth config] ${key}: source=${source}; nonEmpty=${Boolean(process.env[key]?.trim())}`);
+  }
+  const expectedGoogleClientId =
+    '153516560694-77bcj1j879t3u39vdr68vg457coe1end.apps.googleusercontent.com';
+  console.log(`[Google OAuth config] clientIdMatchesExpected=${process.env.GOOGLE_CLIENT_ID === expectedGoogleClientId}`);
   
   // Log important environment variables (without sensitive values)
   console.log('Environment:');
