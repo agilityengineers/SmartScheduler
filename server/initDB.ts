@@ -184,7 +184,11 @@ async function scopeBookingLinkSlugToOwner(): Promise<void> {
   }
 }
 
-// Create tables in the database
+// Create tables in the database. Runs only when the database is empty (see
+// checkTablesExist), as ONE batch that Postgres executes top to bottom inside
+// an implicit transaction: a statement that names a table created further down
+// fails with 42P01 and rolls the whole bootstrap back. Every column that
+// initDefaultData() reads through the Drizzle schema has to be here too.
 async function createTables(): Promise<void> {
   try {
     // Execute SQL statements to create tables
@@ -196,6 +200,8 @@ async function createTables(): Promise<void> {
         password TEXT NOT NULL,
         email TEXT NOT NULL UNIQUE,
         email_verified BOOLEAN DEFAULT FALSE,
+        first_name TEXT,
+        last_name TEXT,
         display_name TEXT,
         profile_picture TEXT,
         avatar_color TEXT,
@@ -203,7 +209,11 @@ async function createTables(): Promise<void> {
         timezone TEXT DEFAULT 'UTC',
         role TEXT NOT NULL DEFAULT 'user',
         organization_id INTEGER,
-        team_id INTEGER
+        team_id INTEGER,
+        stripe_customer_id TEXT CONSTRAINT users_stripe_customer_id_unique UNIQUE,
+        has_free_access BOOLEAN DEFAULT FALSE,
+        trial_ends_at TIMESTAMP,
+        force_password_change BOOLEAN DEFAULT FALSE
       );
 
       -- Organizations table
@@ -211,6 +221,8 @@ async function createTables(): Promise<void> {
         id SERIAL PRIMARY KEY,
         name TEXT NOT NULL,
         description TEXT,
+        stripe_customer_id TEXT CONSTRAINT organizations_stripe_customer_id_unique UNIQUE,
+        trial_ends_at TIMESTAMP,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
@@ -221,6 +233,8 @@ async function createTables(): Promise<void> {
         name TEXT NOT NULL,
         organization_id INTEGER NOT NULL,
         description TEXT,
+        stripe_customer_id TEXT CONSTRAINT teams_stripe_customer_id_unique UNIQUE,
+        trial_ends_at TIMESTAMP,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
@@ -313,10 +327,6 @@ async function createTables(): Promise<void> {
         locked_fields JSONB DEFAULT '[]'
       );
 
-      -- Attribution reference carried in from whoever linked the client here
-      -- (?external_id= / ?utm_content=). Echoed back on the booking webhook.
-      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS external_id TEXT;
-
       -- Add missing columns to booking_links for existing databases
       ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS meeting_type TEXT DEFAULT 'in-person';
       ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS location TEXT;
@@ -357,8 +367,15 @@ async function createTables(): Promise<void> {
         status TEXT DEFAULT 'pending',
         notes TEXT,
         event_id INTEGER,
-        assigned_user_id INTEGER
+        assigned_user_id INTEGER,
+        external_id TEXT
       );
+
+      -- Attribution reference carried in from whoever linked the client here
+      -- (?external_id= / ?utm_content=). Echoed back on the booking webhook.
+      -- Must stay BELOW the CREATE TABLE above: this batch runs top to bottom,
+      -- and on an empty database an ALTER placed earlier fails with 42P01.
+      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS external_id TEXT;
 
       -- Auto-login tokens table
       CREATE TABLE IF NOT EXISTS auto_login_tokens (
@@ -386,9 +403,24 @@ async function createTables(): Promise<void> {
         default_meeting_duration INTEGER DEFAULT 30,
         show_declined_events BOOLEAN DEFAULT FALSE,
         combined_view BOOLEAN DEFAULT TRUE,
+        preferred_timezone TEXT DEFAULT 'UTC',
         working_hours JSONB DEFAULT '{"0":{"enabled":false,"start":"09:00","end":"17:00"},"1":{"enabled":true,"start":"09:00","end":"17:00"},"2":{"enabled":true,"start":"09:00","end":"17:00"},"3":{"enabled":true,"start":"09:00","end":"17:00"},"4":{"enabled":true,"start":"09:00","end":"17:00"},"5":{"enabled":true,"start":"09:00","end":"17:00"},"6":{"enabled":false,"start":"09:00","end":"17:00"}}',
         time_format TEXT DEFAULT '12h',
-        time_blocks JSONB DEFAULT '[]'
+        time_blocks JSONB DEFAULT '[]',
+        metadata JSONB
+      );
+
+      -- Password reset tokens table. createIndexes() indexes it in the same
+      -- batch as every other hot-path index, so without it that whole batch
+      -- rolls back and a fresh database gets none of them.
+      CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        id SERIAL PRIMARY KEY,
+        token TEXT NOT NULL CONSTRAINT password_reset_tokens_token_unique UNIQUE,
+        user_id INTEGER NOT NULL,
+        email TEXT NOT NULL,
+        expires_at TIMESTAMP NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        consumed BOOLEAN DEFAULT FALSE
       );
     `);
   } catch (error) {
