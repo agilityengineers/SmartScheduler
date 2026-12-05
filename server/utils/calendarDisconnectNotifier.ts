@@ -2,47 +2,70 @@ import { storage } from '../storage';
 import { emailService } from './emailService';
 import type { CalendarIntegration } from '@shared/schema';
 
+function providerName(integration: CalendarIntegration): string {
+  switch (integration.type) {
+    case 'google': return 'Google Calendar';
+    case 'outlook': return 'Outlook Calendar';
+    case 'zoom': return 'Zoom';
+    default:
+      return integration.type
+        ? integration.type.charAt(0).toUpperCase() + integration.type.slice(1)
+        : 'Calendar';
+  }
+}
+
 /**
- * Marks a calendar integration as disconnected and emails the owner so that a
- * revoked/expired token doesn't silently stop calendar sync (leaving their
- * availability stale). Only the connected -> disconnected transition triggers an
- * email, so a user isn't notified repeatedly for an already-disconnected
- * integration. Never throws — notification failures must not break sync paths.
+ * Emails the owner that a connection stopped working, so a revoked or expired
+ * token does not leave their availability quietly stale. Never throws -
+ * a notification failure must not break a sync path.
+ *
+ * The caller decides WHEN to notify (only on the connected -> disconnected
+ * transition); this only sends.
+ */
+export async function notifyCalendarDisconnected(
+  integration: CalendarIntegration,
+  reason = 'authorization expired'
+): Promise<void> {
+  try {
+    const user = await storage.getUser(integration.userId);
+    if (!user?.email) return;
+
+    const name = providerName(integration);
+    const consequence = integration.type === 'zoom'
+      ? 'new bookings will not get a Zoom link'
+      : 'SmartScheduler can no longer see your busy times or add bookings to it';
+
+    await emailService.sendEmail({
+      to: user.email,
+      subject: `Action needed: reconnect ${name}`,
+      text:
+        `Your ${name} connection stopped working, so ${consequence}.\n\n` +
+        `Reason: ${reason}\n\n` +
+        `Open Integrations in SmartScheduler and choose Reconnect to restore it.`,
+      html:
+        `<p>Your <strong>${name}</strong> connection stopped working, so ${consequence}.</p>` +
+        `<p><em>${reason.replace(/</g, '&lt;')}</em></p>` +
+        `<p>Open <strong>Integrations</strong> in SmartScheduler and choose ` +
+        `<strong>Reconnect</strong> to restore it.</p>`,
+    });
+    console.log(`[calendar] Notified user ${integration.userId} that ${name} needs reconnecting`);
+  } catch (err) {
+    console.error('[calendar] Failed to notify user of calendar disconnect:', err);
+  }
+}
+
+/**
+ * Marks an integration as needing reconnection and notifies its owner.
+ * Kept for existing callers; the logic lives in integrationTokens.
  */
 export async function markCalendarDisconnected(
   integration: CalendarIntegration,
   reason = 'authorization expired'
 ): Promise<void> {
   try {
-    // Already disconnected — nothing to transition or notify.
-    if (integration.isConnected === false) return;
-
-    await storage.updateCalendarIntegration(integration.id, { isConnected: false });
-
-    const user = await storage.getUser(integration.userId);
-    if (!user?.email) return;
-
-    const providerName = integration.type
-      ? integration.type.charAt(0).toUpperCase() + integration.type.slice(1)
-      : 'Calendar';
-
-    await emailService.sendEmail({
-      to: user.email,
-      subject: `Action needed: your ${providerName} calendar was disconnected`,
-      text:
-        `Your ${providerName} calendar connection stopped working (${reason}), so SmartScheduler ` +
-        `can no longer sync it. Please reconnect it from Settings > Integrations to keep your ` +
-        `availability accurate.`,
-      html:
-        `<p>Your <strong>${providerName}</strong> calendar connection stopped working (${reason}), ` +
-        `so SmartScheduler can no longer sync it.</p>` +
-        `<p>Please reconnect it from <strong>Settings &rarr; Integrations</strong> to keep your ` +
-        `availability accurate.</p>`,
-    });
-    console.log(
-      `[calendar] Notified user ${integration.userId} that their ${providerName} calendar disconnected`
-    );
+    const { markNeedsReconnect } = await import('./integrationTokens');
+    await markNeedsReconnect(integration, reason);
   } catch (err) {
-    console.error('[calendar] Failed to notify user of calendar disconnect:', err);
+    console.error('[calendar] Failed to mark calendar disconnected:', err);
   }
 }

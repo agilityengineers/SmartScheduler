@@ -175,20 +175,21 @@ async function testOAuthConfigGuards() {
   // was bounced to a Google "invalid_client" error page with no explanation.
   await expectThrows(
     'generateGoogleAuthUrl throws when unconfigured',
-    () => generateGoogleAuthUrl(),
+    () => generateGoogleAuthUrl('state'),
     'GOOGLE_CLIENT_ID'
   );
   await expectThrows(
     'generateOutlookAuthUrl throws when unconfigured',
-    () => generateOutlookAuthUrl(),
+    () => generateOutlookAuthUrl('state'),
     'OUTLOOK_CLIENT_ID'
   );
 
   // With credentials present the URL must build and carry the right scopes.
   process.env.GOOGLE_CLIENT_ID = 'test-client-id';
   process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
-  const url = generateGoogleAuthUrl();
+  const url = generateGoogleAuthUrl('nonce.signature');
   check('auth URL carries the client id', url.includes('test-client-id'));
+  check('auth URL carries the state it was given, verbatim', url.includes('state=nonce.signature'));
   check('auth URL requests offline access for a refresh token', url.includes('access_type=offline'));
   check('auth URL requests the calendar scope', url.includes('calendar'));
 

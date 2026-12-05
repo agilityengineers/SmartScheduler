@@ -3,9 +3,20 @@ import { storage } from '../storage';
 import {
   generateOutlookAuthUrl,
   getOutlookTokens,
-  refreshOutlookAccessToken,
   revokeOutlookToken
 } from '../utils/oauthUtils';
+import {
+  IntegrationStatus,
+  ReconnectRequiredError,
+  ensureFreshAccessToken,
+  withIntegrationAuth,
+  recordSyncSuccess,
+  recordSyncFailure,
+  getCalendarSelection,
+  describeProviderError,
+  type ProviderCalendar,
+  type CalendarSyncResult,
+} from '../utils/integrationTokens';
 import axios from 'axios';
 import { Client } from '@microsoft/microsoft-graph-client';
 import type { Event as GraphEvent } from '@microsoft/microsoft-graph-types';
@@ -78,136 +89,130 @@ export class OutlookCalendarService {
   async initialize(integrationId?: number): Promise<boolean> {
     if (integrationId) {
       // If integrationId is provided, initialize that specific integration
-      this.integration = await storage.getCalendarIntegration(integrationId);
-      return !!this.integration && 
-             this.integration.userId === this.userId && 
-             this.integration.type === 'outlook' && 
-             !!this.integration.isConnected;
-    } else {
-      // Default to the primary integration
-      const integrations = await storage.getCalendarIntegrations(this.userId);
-      this.integration = integrations.find(i => i.type === 'outlook' && i.isPrimary);
-      
-      // If no primary found, try to use any outlook integration
-      if (!this.integration) {
-        this.integration = integrations.find(i => i.type === 'outlook');
-      }
-      
-      return !!this.integration && !!this.integration.isConnected;
-    }
-  }
-
-  async isAuthenticated(integrationId?: number): Promise<boolean> {
-    if (integrationId) {
-      // Check if the specific integration is authenticated
       const integration = await storage.getCalendarIntegration(integrationId);
-      return !!integration && 
-             integration.userId === this.userId && 
-             integration.type === 'outlook' && 
-             !!integration.isConnected;
+      const valid = !!integration &&
+        integration.userId === this.userId &&
+        integration.type === 'outlook';
+      this.integration = valid ? integration : undefined;
+      return valid && !!integration!.isConnected;
     }
-    
-    // Otherwise check the current integration
-    if (!this.integration) {
-      await this.initialize();
-    }
-    
-    // Check if token needs to be refreshed
-    if (this.integration && this.integration.isConnected) {
-      if (this.integration.expiresAt && new Date(this.integration.expiresAt) < new Date()) {
-        try {
-          // Token has expired, refresh it
-          if (this.integration.refreshToken) {
-            const credentials = await refreshOutlookAccessToken(this.integration.refreshToken);
-            
-            // Update the integration with new tokens
-            if (credentials.access_token) {
-              await storage.updateCalendarIntegration(this.integration.id, {
-                accessToken: credentials.access_token,
-                refreshToken: credentials.refresh_token || this.integration.refreshToken,
-                expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-              });
-            }
-          } else {
-            // No refresh token available, mark as disconnected
-            await storage.updateCalendarIntegration(this.integration.id, { isConnected: false });
-            return false;
-          }
-        } catch (error) {
-          console.error('Failed to refresh Outlook token:', error);
-          // Mark as disconnected if we can't refresh the token
-          await storage.updateCalendarIntegration(this.integration.id, { isConnected: false });
-          return false;
-        }
-      }
-    }
-    
+
+    // No id given: use a connection that works. The primary first, but never a
+    // disconnected primary while a connected calendar sits next to it.
+    const rows = (await storage.getCalendarIntegrations(this.userId)).filter(i => i.type === 'outlook');
+    this.integration =
+      rows.find(i => i.isPrimary && i.isConnected) ||
+      rows.find(i => i.isConnected) ||
+      rows.find(i => i.isPrimary) ||
+      rows[0];
+
     return !!this.integration && !!this.integration.isConnected;
   }
 
-  async getAuthUrl(originDomain?: string): Promise<string> {
-    return generateOutlookAuthUrl(undefined, originDomain);
+  /**
+   * True when the integration (the given one, or the default) is connected and
+   * holds a usable access token, refreshing it first if it has expired.
+   */
+  async isAuthenticated(integrationId?: number): Promise<boolean> {
+    if (integrationId) {
+      if (!await this.initialize(integrationId)) return false;
+    } else if (!this.integration) {
+      await this.initialize();
+    }
+
+    if (!this.integration || !this.integration.isConnected) {
+      return false;
+    }
+
+    try {
+      this.integration = await ensureFreshAccessToken(this.integration);
+      return true;
+    } catch (error) {
+      // A dead grant has already been recorded on the row (and the user told);
+      // anything else is transient and has been written to the row's error.
+      console.error(
+        `[OutlookCalendarService] Integration ${this.integration.id} is not usable:`,
+        error instanceof Error ? error.message : error
+      );
+      return false;
+    }
   }
 
-  async handleAuthCallback(code: string, calendarId: string = 'primary', name: string = 'Outlook Calendar', originDomain?: string): Promise<CalendarIntegration> {
+  async getAuthUrl(state: string, originDomain?: string): Promise<string> {
+    return generateOutlookAuthUrl(state, originDomain);
+  }
+
+  async handleAuthCallback(code: string, calendarId: string = 'primary', name?: string, originDomain?: string): Promise<CalendarIntegration> {
     // Exchange the authorization code for tokens
     const tokens = await getOutlookTokens(code, originDomain);
-    
+
     // Get the access token and refresh token
     const accessToken = tokens.access_token || '';
     const refreshToken = tokens.refresh_token || '';
-    
+
     // Determine when the token expires
     const expiresAt = new Date(tokens.expiry_date || Date.now() + 3600 * 1000);
-    
-    // Try to get calendar information if available
-    if (calendarId === 'primary' || !name) {
+
+    // Identify the account and its default calendar. The calendar id is what
+    // identifies this connection, so reconnecting lands on the same row.
+    let accountEmail: string | null = null;
+    let defaultCalendarName: string | null = null;
+    const headers = { Authorization: `Bearer ${accessToken}` };
+    try {
+      const userResponse = await axios.get('https://graph.microsoft.com/v1.0/me', { headers });
+      accountEmail = userResponse.data?.mail || userResponse.data?.userPrincipalName || null;
+    } catch (error) {
+      console.error('Error fetching the Microsoft account profile:', describeProviderError(error));
+    }
+    if (calendarId === 'primary') {
       try {
-        // Call the Microsoft Graph API to get user and calendar info
-        const userResponse = await axios.get('https://graph.microsoft.com/v1.0/me', {
-          headers: { Authorization: `Bearer ${accessToken}` }
-        });
-        
-        const calendarResponse = await axios.get('https://graph.microsoft.com/v1.0/me/calendar', {
-          headers: { Authorization: `Bearer ${accessToken}` }
-        });
-        
-        if (calendarResponse.data && calendarResponse.data.id) {
+        const calendarResponse = await axios.get('https://graph.microsoft.com/v1.0/me/calendar', { headers });
+        if (calendarResponse.data?.id) {
           calendarId = calendarResponse.data.id;
-          name = name || calendarResponse.data.name || `${userResponse.data.displayName}'s Calendar` || 'Outlook Calendar';
+          defaultCalendarName = calendarResponse.data.name || null;
         }
       } catch (error) {
-        console.error('Error fetching Outlook calendar details:', error);
+        console.error('Error fetching Outlook calendar details:', describeProviderError(error));
         // Continue with default values if there was an error
       }
     }
 
+    const existing = (await storage.getCalendarIntegrations(this.userId))
+      .filter(i => i.type === 'outlook');
+    // One row per Microsoft account: reuse the row for this calendar id, or
+    // adopt a legacy row that never learned which account it was for.
+    const match =
+      existing.find(i => i.calendarId === calendarId) ||
+      existing.find(i => !i.calendarId || i.calendarId === 'primary' || i.calendarId === 'calendar');
+
     const fields = {
       userId: this.userId,
       type: 'outlook',
-      name: name,
+      name: name || match?.name || accountEmail || defaultCalendarName || 'Outlook Calendar',
       accessToken,
       // Keep any existing refresh token if this exchange did not return one.
       ...(refreshToken ? { refreshToken } : {}),
       expiresAt,
-      calendarId: calendarId,
-      lastSynced: new Date(),
+      calendarId,
       isConnected: true,
+      status: IntegrationStatus.ACTIVE,
+      error: null,
+      metadata: {
+        ...((match?.metadata as Record<string, unknown> | null) || {}),
+        accountEmail,
+      },
     };
-
-    // Reconnecting the same Outlook calendar used to append a new row each time,
-    // leaving the user with duplicate calendar cards. Reuse the row for this
-    // calendar id when one already exists.
-    const existing = (await storage.getCalendarIntegrations(this.userId))
-      .filter(i => i.type === 'outlook');
-    const match = existing.find(i => i.calendarId === calendarId);
 
     let integration: CalendarIntegration | undefined;
     if (match) {
       console.log(`[OutlookCalendarService] Reconnecting existing integration ${match.id}`);
       integration = await storage.updateCalendarIntegration(match.id, fields as any);
     } else {
-      integration = await storage.createCalendarIntegration({ ...fields, refreshToken, isPrimary: false } as any);
+      const created = await storage.createCalendarIntegration({ ...fields, refreshToken, isPrimary: false } as any);
+      // status is not part of the insert shape; set it explicitly.
+      integration = await storage.updateCalendarIntegration(created.id, {
+        status: fields.status, error: null,
+      }) ?? created;
     }
 
     // Return the non-null integration or throw an error
@@ -217,6 +222,19 @@ export class OutlookCalendarService {
 
     this.integration = integration;
     return integration;
+  }
+
+  /**
+   * Runs a Graph call for one integration with a valid token, refreshing it
+   * first when it has expired and once more if Graph rejects it.
+   */
+  private call<T>(integration: CalendarIntegration, fn: (client: Client) => Promise<T>): Promise<T> {
+    return withIntegrationAuth(integration, fresh => fn(this.createGraphClient(fresh.accessToken || '')));
+  }
+
+  private isNotFound(error: any): boolean {
+    const status = error?.statusCode ?? error?.response?.status;
+    return status === 404 || status === 410;
   }
 
   async listEvents(startDate: Date, endDate: Date, integrationId?: number): Promise<Event[]> {
@@ -292,42 +310,9 @@ export class OutlookCalendarService {
       event.calendarIntegrationId = integration.id;
     }
 
-    // Check if token needs refreshing
-    if (integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[OutlookCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-
-        const credentials = await refreshOutlookAccessToken(integration.refreshToken);
-
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[OutlookCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Outlook Calendar token');
-      }
-    }
-
-    // Create Graph API client
-    const graphClient = this.createGraphClient(integration.accessToken || '');
-
-    // Prepare the event for Microsoft Graph API
-    const calendarPath = this.calendarPath(integration.calendarId);
+    // Bookings go to the calendar picked under "Add bookings to" in Manage -
+    // the account's default calendar unless the user chose another.
+    const calendarPath = this.calendarPath(getCalendarSelection(integration).writeCalendarId);
     console.log('[OutlookCalendarService] Using calendar path:', calendarPath);
 
     // Convert our event model to Microsoft Graph event format
@@ -399,9 +384,9 @@ export class OutlookCalendarService {
 
     try {
       // Call the Microsoft Graph API to create the event
-      const response = await graphClient
-        .api(`${calendarPath}/events`)
-        .post(outlookEvent);
+      const response = await this.call(integration, client =>
+        client.api(`${calendarPath}/events`).post(outlookEvent)
+      );
 
       console.log('[OutlookCalendarService] Event created successfully:', response.id);
 
@@ -414,11 +399,13 @@ export class OutlookCalendarService {
 
       return createdEvent;
     } catch (error: any) {
-      console.error('[OutlookCalendarService] Error creating event in Outlook Calendar:', error);
-      if (error.response) {
-        console.error('[OutlookCalendarService] Error response:', error.response.data);
-      }
-      throw new Error(`Failed to create Outlook Calendar event: ${error.message}`);
+      console.error(
+        '[OutlookCalendarService] Error creating event in Outlook Calendar:',
+        describeProviderError(error)
+      );
+      // Keep the reason when the connection itself is dead, so the caller can say so.
+      if (error instanceof ReconnectRequiredError) throw error;
+      throw new Error(`Failed to create Outlook Calendar event: ${describeProviderError(error)}`);
     }
   }
 
@@ -468,49 +455,18 @@ export class OutlookCalendarService {
       return storage.updateEvent(eventId, event);
     }
 
-    // Check if token needs refreshing
-    if (integration && integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[OutlookCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-
-        const credentials = await refreshOutlookAccessToken(integration.refreshToken);
-
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[OutlookCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Outlook Calendar token');
-      }
+    const target = integration ?? this.integration;
+    if (!target) {
+      throw new Error('Not authenticated with Outlook Calendar');
     }
-
-    // Create Graph API client
-    const graphClient = this.createGraphClient(integration?.accessToken || '');
-
-    // Prepare the event for Microsoft Graph API
-    const calendarPath = this.calendarPath(integration?.calendarId);
-    console.log('[OutlookCalendarService] Using calendar path:', calendarPath);
+    const externalId = existingEvent.externalId;
 
     try {
-      // First get the current event from Outlook Calendar
-      const currentEvent = await graphClient
-        .api(`${calendarPath}/events/${existingEvent.externalId}`)
-        .get();
+      // First get the current event from Outlook Calendar. Graph addresses an
+      // event by id alone, whichever calendar it sits on.
+      const currentEvent = await this.call(target, client =>
+        client.api(`/me/events/${externalId}`).get()
+      );
 
       // Update the event fields that were provided
       const updatedEvent: any = { ...currentEvent };
@@ -563,9 +519,9 @@ export class OutlookCalendarService {
       }
 
       // Call the Microsoft Graph API to update the event
-      await graphClient
-        .api(`${calendarPath}/events/${existingEvent.externalId}`)
-        .update(updatedEvent);
+      await this.call(target, client =>
+        client.api(`/me/events/${externalId}`).update(updatedEvent)
+      );
 
       console.log('[OutlookCalendarService] Event updated successfully');
     } catch (error: any) {
@@ -619,49 +575,15 @@ export class OutlookCalendarService {
       return storage.deleteEvent(eventId);
     }
 
-    // Check if token needs refreshing
-    if (integration && integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[OutlookCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-
-        const credentials = await refreshOutlookAccessToken(integration.refreshToken);
-
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[OutlookCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Outlook Calendar token');
-      }
+    const target = integration ?? this.integration;
+    if (!target) {
+      throw new Error('Not authenticated with Outlook Calendar');
     }
-
-    // Create Graph API client
-    const graphClient = this.createGraphClient(integration?.accessToken || '');
-
-    // Prepare the event for Microsoft Graph API
-    const calendarPath = this.calendarPath(integration?.calendarId);
-    console.log('[OutlookCalendarService] Using calendar path:', calendarPath);
+    const externalId = existingEvent.externalId;
 
     try {
-      // Call the Microsoft Graph API to delete the event
-      await graphClient
-        .api(`${calendarPath}/events/${existingEvent.externalId}`)
-        .delete();
+      // Graph addresses an event by id alone, whichever calendar it sits on.
+      await this.call(target, client => client.api(`/me/events/${externalId}`).delete());
 
       console.log('[OutlookCalendarService] Event deleted successfully from Outlook Calendar');
     } catch (error: any) {
@@ -676,10 +598,8 @@ export class OutlookCalendarService {
     return storage.deleteEvent(eventId);
   }
 
-  async syncEvents(integrationId?: number): Promise<void> {
-    console.log('[OutlookCalendarService] Syncing events with Outlook Calendar');
-
-    let integration;
+  async syncEvents(integrationId?: number): Promise<CalendarSyncResult> {
+    let integration: CalendarIntegration | undefined;
 
     if (integrationId) {
       // If integrationId is provided, sync that specific integration
@@ -692,53 +612,18 @@ export class OutlookCalendarService {
       if (!integration.isConnected) {
         throw new Error('Calendar is not connected');
       }
-    }
-    else {
+    } else {
       // Otherwise sync the current integration
       if (!await this.isAuthenticated()) {
         throw new Error('Not authenticated with Outlook Calendar');
       }
-
-      if (!this.integration) {
-        throw new Error('No active Outlook Calendar integration');
-      }
-
       integration = this.integration;
     }
 
-    // Check if token needs refreshing
-    if (integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[OutlookCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-
-        const credentials = await refreshOutlookAccessToken(integration.refreshToken);
-
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[OutlookCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Outlook Calendar token');
-      }
+    if (!integration) {
+      throw new Error('No active Outlook Calendar integration');
     }
-
-    // Create Graph API client
-    const graphClient = this.createGraphClient(integration.accessToken || '');
+    const target = integration;
 
     // Set sync window to last 30 days and next 90 days
     const timeMin = new Date();
@@ -748,35 +633,62 @@ export class OutlookCalendarService {
     timeMax.setDate(timeMax.getDate() + 90); // 90 days in the future
 
     try {
-      // Get all events from Outlook Calendar via Microsoft Graph API
-      // Using calendarView to get recurring event instances expanded
-      const calendarPath = this.calendarPath(integration.calendarId);
-      console.log('[OutlookCalendarService] Fetching events from:', calendarPath);
+      // Every calendar ticked under "Check for conflicts" in Manage. The
+      // account's default calendar when nothing has been chosen.
+      const { conflictCalendarIds } = getCalendarSelection(target);
+      console.log(
+        `[OutlookCalendarService] Syncing integration ${target.id} - ${conflictCalendarIds.length} calendar(s)`
+      );
 
-      // Page through the whole window. Graph returns at most $top items per
-      // page, so a busy calendar previously lost everything past the first 250.
       const outlookEvents: GraphEvent[] = [];
-      let request: any = graphClient
-        .api(`${calendarPath}/calendarView`)
-        .query({
-          startDateTime: timeMin.toISOString(),
-          endDateTime: timeMax.toISOString(),
-          $top: 250,
-          $orderby: 'start/dateTime'
-        });
+      let calendarsFetched = 0;
 
-      while (request) {
-        const response: any = await request.get();
-        outlookEvents.push(...((response.value || []) as GraphEvent[]));
-        const nextLink = response['@odata.nextLink'];
-        request = nextLink ? graphClient.api(nextLink) : null;
+      for (const calendarId of conflictCalendarIds) {
+        const calendarPath = this.calendarPath(calendarId);
+        try {
+          // calendarView expands recurring events into instances. Page through
+          // the whole window: Graph returns at most $top items per page, so a
+          // busy calendar previously lost everything past the first 250.
+          const page = await this.call(target, async client => {
+            const collected: GraphEvent[] = [];
+            let request: any = client
+              .api(`${calendarPath}/calendarView`)
+              .query({
+                startDateTime: timeMin.toISOString(),
+                endDateTime: timeMax.toISOString(),
+                $top: 250,
+                $orderby: 'start/dateTime'
+              });
+
+            while (request) {
+              const response: any = await request.get();
+              collected.push(...((response.value || []) as GraphEvent[]));
+              const nextLink = response['@odata.nextLink'];
+              request = nextLink ? client.api(nextLink) : null;
+            }
+            return collected;
+          });
+          outlookEvents.push(...page);
+          calendarsFetched++;
+        } catch (error) {
+          // A calendar the user has since left or deleted must not stop the
+          // others from syncing; its events fall out in the prune pass below.
+          if (this.isNotFound(error) && conflictCalendarIds.length > 1) {
+            console.warn(`[OutlookCalendarService] Calendar ${calendarPath} is no longer available; skipping it`);
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      if (calendarsFetched === 0) {
+        throw new Error('None of the selected calendars could be read');
       }
 
       console.log(`[OutlookCalendarService] Found ${outlookEvents.length} events in Outlook Calendar`);
 
       // Get existing events from our database
       const existingEvents = await storage.getEvents(this.userId, timeMin, timeMax);
-      console.log(`[OutlookCalendarService] Found ${existingEvents.length} events in local database`);
 
       // Create a map of external IDs to existing events for quick lookup
       const existingEventMap = new Map<string, Event>();
@@ -800,6 +712,16 @@ export class OutlookCalendarService {
           continue;
         }
 
+        // A meeting its organiser cancelled lingers on the calendar until the
+        // user dismisses it. It is not happening, so it must not block time:
+        // leave it out of seenExternalIds and the prune pass removes any copy.
+        if (outlookEvent.isCancelled) {
+          continue;
+        }
+
+        if (seenExternalIds.has(outlookEvent.id)) {
+          continue;
+        }
         seenExternalIds.add(outlookEvent.id);
 
         const mapped = {
@@ -819,7 +741,7 @@ export class OutlookCalendarService {
           // Convert the Outlook Calendar event to our format
           const newEvent: InsertEvent = {
             userId: this.userId,
-            calendarIntegrationId: integration.id,
+            calendarIntegrationId: target.id,
             calendarType: 'outlook',
             externalId: outlookEvent.id,
             ...mapped
@@ -845,14 +767,13 @@ export class OutlookCalendarService {
       }
 
       // Create events in our database
-      if (eventsToCreate.length > 0) {
-        console.log(`[OutlookCalendarService] Creating ${eventsToCreate.length} new events in local database`);
-        for (const event of eventsToCreate) {
-          try {
-            await storage.createEvent(event);
-          } catch (error: any) {
-            console.error('[OutlookCalendarService] Error creating event:', error);
-          }
+      let createdCount = 0;
+      for (const event of eventsToCreate) {
+        try {
+          await storage.createEvent(event);
+          createdCount++;
+        } catch (error: any) {
+          console.error('[OutlookCalendarService] Error creating event:', error);
         }
       }
 
@@ -863,7 +784,7 @@ export class OutlookCalendarService {
       for (const event of existingEvents) {
         if (
           event.calendarType === 'outlook' &&
-          event.calendarIntegrationId === integration.id &&
+          event.calendarIntegrationId === target.id &&
           event.externalId &&
           !seenExternalIds.has(event.externalId)
         ) {
@@ -877,23 +798,60 @@ export class OutlookCalendarService {
       }
 
       console.log(
-        `[OutlookCalendarService] Sync summary - created: ${eventsToCreate.length}, ` +
-        `updated: ${updatedCount}, removed: ${deletedCount}`
+        `[OutlookCalendarService] Sync summary for integration ${target.id} - fetched: ${seenExternalIds.size}, ` +
+        `created: ${createdCount}, updated: ${updatedCount}, removed: ${deletedCount}`
       );
 
-      // Update the last synced timestamp
-      await storage.updateCalendarIntegration(integration.id, {
-        lastSynced: new Date()
-      });
+      // Only now - after the provider actually answered - does last_synced move.
+      await recordSyncSuccess(target.id);
 
-      console.log('[OutlookCalendarService] Sync completed successfully');
+      return {
+        fetched: seenExternalIds.size,
+        created: createdCount,
+        updated: updatedCount,
+        removed: deletedCount,
+      };
     } catch (error: any) {
-      console.error('[OutlookCalendarService] Error syncing events:', error);
-      if (error.response) {
-        console.error('[OutlookCalendarService] Error response:', error.response.data);
-      }
-      throw new Error(`Failed to sync Outlook Calendar: ${error.message}`);
+      console.error(
+        `[OutlookCalendarService] Sync failed for integration ${target.id}:`,
+        describeProviderError(error)
+      );
+      await recordSyncFailure(target.id, error);
+      if (error instanceof ReconnectRequiredError) throw error;
+      throw new Error(`Failed to sync Outlook Calendar: ${describeProviderError(error)}`);
     }
+  }
+
+  /** Lists the calendars in the connected Microsoft account, for the Manage picker. */
+  async listCalendars(integrationId: number): Promise<ProviderCalendar[]> {
+    const integration = await storage.getCalendarIntegration(integrationId);
+    if (!integration || integration.userId !== this.userId || integration.type !== 'outlook') {
+      throw new Error('Invalid calendar integration ID');
+    }
+    if (!integration.isConnected) {
+      throw new Error('Calendar is not connected');
+    }
+
+    const calendars = await this.call(integration, async client => {
+      const collected: any[] = [];
+      let request: any = client.api('/me/calendars').query({ $top: 100 });
+      while (request) {
+        const response: any = await request.get();
+        collected.push(...(response.value || []));
+        const nextLink = response['@odata.nextLink'];
+        request = nextLink ? client.api(nextLink) : null;
+      }
+      return collected;
+    });
+
+    return calendars
+      .filter(calendar => !!calendar.id)
+      .map(calendar => ({
+        id: calendar.id as string,
+        name: calendar.name || 'Calendar',
+        primary: !!calendar.isDefaultCalendar,
+        canWrite: calendar.canEdit !== false,
+      }));
   }
 
   /**
@@ -914,6 +872,9 @@ export class OutlookCalendarService {
       accessToken: null,
       refreshToken: null,
       expiresAt: null,
+      // A deliberate disconnect, not a failure: the UI offers "Connect", not "Reconnect".
+      status: IntegrationStatus.DISCONNECTED,
+      error: null,
     });
   }
 

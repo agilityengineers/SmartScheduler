@@ -75,6 +75,7 @@ tsx server/tests/<test-file>.ts
    - `stripe.ts` - Subscription and payment routes
    - `stripeProductsManager.ts` - Stripe product/price management
    - `smartSchedulerWebhook.ts` - External webhook integrations
+   - `calendarIntegrations.ts` - Per-integration calendar picker and on-demand sync (the Manage dialog)
 
 3. **Booking Validation:** Enforces lead time, buffer times, per-day limits, timezone conversion.
 
@@ -97,6 +98,15 @@ tsx server/tests/<test-file>.ts
    - Public URLs resolve the owner first via `resolveUserByPath()` in `server/utils/pathUtils.ts`: the canonical `first.last` path (segments slugified, so "Dr. Nadine Richards" is `dr-nadine.richards`), then the pre-slugify form, then a bare username; callers 307 to the canonical form. `pathUtils.ts` is the only copy of path logic — the client gets URLs from `/api/booking/:id/url`, never by rebuilding them.
    - Support finds who holds a slug and releases it from **Admin → Booking Links** (`server/routes/adminBookingLinks.ts`, audit-logged), or against production with `tsx server/scripts/inspectBookingSlug.ts <slug>` and `tsx server/scripts/releaseBookingSlug.ts <slug> --owner <id|username|email> --confirm`.
    - Checks: `tsx server/tests/bookingSlugScopeTest.ts`.
+
+9. **Google / Outlook / Zoom connections go through `server/utils/integrationTokens.ts`.** It is the only place a token is refreshed and the only place a connection is declared dead. The rules that keep "Connected" truthful:
+   - **Name the integration.** Call `service.isAuthenticated(integrationId)` / `syncEvents(integrationId)` with the row you mean. The no-argument form picks the user's default row, which is a different row whenever they have two - that is how a connected calendar went ten months importing nothing.
+   - **Provider calls go through `withIntegrationAuth()`** (the services' private `call()`): refresh if near expiry, retry once on a 401, and on a dead grant (`invalid_grant`) set `isConnected=false`, `status='reconnect_required'`, `error`, move `isPrimary` to a working row and email the owner once. A transient failure (network, 5xx, `invalid_client`) sets `status='error'` and stays connected.
+   - **`lastSynced` means "we read the calendar".** Only `recordSyncSuccess()` writes it. The poller claims rows with `last_sync_attempt_at`; never stamp `last_synced` to claim work.
+   - **`status`** is `active | error | reconnect_required | disconnected`. `GET /api/integrations` turns it into `needsReconnect`, which is what makes the Integrations page say "Reconnect" instead of "Connected". **`settings`** holds `{ conflictCalendarIds, writeCalendarId }` - read it with `getCalendarSelection()`.
+   - **One row per account.** `ensureCalendarIntegrationIntegrity()` in `server/initDB.ts` merges duplicates on boot and adds a partial unique index on `(user_id, type, calendar_id)`; `handleAuthCallback` updates the existing row when the same account signs in again.
+   - **OAuth `state` is a signed, single-use nonce** bound to the session user and provider (`server/utils/oauthState.ts`). Every `/auth` route creates one with `createOAuthState()` and every callback calls `consumeOAuthState()` before touching the code. A new provider needs both.
+   - Checks: `tsx server/tests/calendarSyncReconnectTest.ts`, and against a scratch Postgres `tsx server/tests/calendarIntegrationDbTest.ts` (see its header).
 
 ## Environment Variables
 

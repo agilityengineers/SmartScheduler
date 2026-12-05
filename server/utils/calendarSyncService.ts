@@ -4,6 +4,12 @@ import { GoogleCalendarService } from '../calendarServices/googleCalendar';
 import { OutlookCalendarService } from '../calendarServices/outlookCalendar';
 import { ICalendarService } from '../calendarServices/iCalendarService';
 import { ICloudService } from '../calendarServices/iCloudService';
+import { ZoomService } from '../calendarServices/zoomService';
+import {
+  ReconnectRequiredError,
+  describeProviderError,
+  type CalendarSyncResult,
+} from './integrationTokens';
 
 /**
  * Keeps the local mirror of external calendars fresh.
@@ -13,6 +19,13 @@ import { ICloudService } from '../calendarServices/iCloudService';
  * the moment a booking was actually committed. This adds a background poller
  * that refreshes connected integrations on an interval, plus an on-demand
  * refresh the booking path uses before its final conflict check.
+ *
+ * Two rules this file exists to keep:
+ *   - a sync always targets the integration row it was asked about (it used to
+ *     authenticate whichever row was primary, so a connected non-primary
+ *     calendar was never read), and
+ *   - last_synced moves only when the provider was actually read. The poller's
+ *     own bookkeeping lives in last_sync_attempt_at.
  */
 
 const usePostgres = () =>
@@ -20,13 +33,29 @@ const usePostgres = () =>
 
 // How long an integration may go unsynced before the poller picks it up.
 const DEFAULT_STALE_AFTER_MS = 10 * 60 * 1000;
+// Zoom has nothing to sync, but its refresh token lapses after 90 days without
+// use. A daily refresh keeps an idle connection alive, and surfaces a dead one
+// on the Integrations page before a booking needs it.
+const KEEP_ALIVE_AFTER_MS = 24 * 60 * 60 * 1000;
 // How many integrations one tick will sync. Keeps a large tenant from stalling
 // the loop and bounds concurrent provider API calls.
 const DEFAULT_BATCH_SIZE = 25;
-// Providers with a real remote to pull from ('zapier' and 'zoom' have none).
+// Providers with a real remote calendar to pull from.
 const SYNCABLE_TYPES = ['google', 'outlook', 'ical', 'icloud'] as const;
+// Providers we only keep authorised.
+const KEEP_ALIVE_TYPES = ['zoom'] as const;
 
 type SyncableType = typeof SYNCABLE_TYPES[number];
+
+export interface IntegrationSyncOutcome {
+  ok: boolean;
+  /** Counts from the provider, when the provider reports them. */
+  result?: CalendarSyncResult;
+  /** Why it failed, in words fit to show the user. */
+  error?: string;
+  /** The grant is dead: only reconnecting will fix it. */
+  reconnectRequired?: boolean;
+}
 
 function getService(type: string, userId: number) {
   switch (type) {
@@ -43,29 +72,45 @@ export class CalendarSyncService {
   private running = false;
 
   /**
-   * Syncs one integration. Returns false when the integration could not be
-   * synced (not authenticated, provider error) so callers can count failures;
-   * never throws, because one bad integration must not stop a batch.
+   * Syncs one integration and reports what happened. Never throws, because one
+   * bad integration must not stop a batch.
    */
-  async syncIntegration(userId: number, integrationId: number, type: string): Promise<boolean> {
-    const service = getService(type, userId);
-    if (!service) return false;
-
+  async syncIntegrationDetailed(userId: number, integrationId: number, type: string): Promise<IntegrationSyncOutcome> {
     try {
-      if (!await service.isAuthenticated()) {
-        console.warn(
-          `[calendarSync] Integration ${integrationId} (${type}, user ${userId}) is not authenticated; skipping`
-        );
-        return false;
+      if (type === 'zoom') {
+        await new ZoomService(userId).verifyConnection(integrationId);
+        return { ok: true };
       }
-      await service.syncEvents(integrationId);
-      return true;
+
+      const service = getService(type, userId);
+      if (!service) return { ok: false, error: `Nothing to sync for ${type}` };
+
+      // Authenticate THIS integration. The no-argument form checks the user's
+      // default calendar, which is a different row whenever they have more than
+      // one - the bug that left a connected calendar with zero imported events.
+      if (!await service.isAuthenticated(integrationId)) {
+        const row = await storage.getCalendarIntegration(integrationId);
+        const error = row?.error || 'This calendar is not connected';
+        console.warn(
+          `[calendarSync] Integration ${integrationId} (${type}, user ${userId}) is not usable; skipping: ${error}`
+        );
+        return { ok: false, error, reconnectRequired: row ? !row.isConnected : true };
+      }
+
+      const result = await service.syncEvents(integrationId);
+      return { ok: true, result: result || undefined };
     } catch (err) {
+      const error = describeProviderError(err);
       console.error(
-        `[calendarSync] Failed to sync integration ${integrationId} (${type}, user ${userId}):`, err
+        `[calendarSync] Failed to sync integration ${integrationId} (${type}, user ${userId}): ${error}`
       );
-      return false;
+      return { ok: false, error, reconnectRequired: err instanceof ReconnectRequiredError };
     }
+  }
+
+  /** Syncs one integration. Returns false when it could not be synced. */
+  async syncIntegration(userId: number, integrationId: number, type: string): Promise<boolean> {
+    return (await this.syncIntegrationDetailed(userId, integrationId, type)).ok;
   }
 
   /**
@@ -96,9 +141,13 @@ export class CalendarSyncService {
    * Claims and syncs a batch of stale integrations.
    *
    * The claim is an atomic UPDATE ... FOR UPDATE SKIP LOCKED that stamps
-   * last_synced up front, so concurrent instances never pick the same
+   * last_sync_attempt_at up front, so concurrent instances never pick the same
    * integration and a persistently failing one backs off to one attempt per
    * staleness window instead of being retried every tick.
+   *
+   * It deliberately does NOT touch last_synced. That column used to carry the
+   * claim, which made a calendar that had not been read for months look as if
+   * it had synced a minute ago.
    */
   private async syncStaleIntegrations(
     staleAfterMs = DEFAULT_STALE_AFTER_MS,
@@ -113,18 +162,28 @@ export class CalendarSyncService {
     try {
       const { rows } = await pool.query(
         `UPDATE calendar_integrations
-            SET last_synced = now()
+            SET last_sync_attempt_at = now()
           WHERE id IN (
             SELECT id FROM calendar_integrations
              WHERE is_connected = true
-               AND type = ANY($1::text[])
-               AND (last_synced IS NULL OR last_synced < now() - ($2::int * interval '1 millisecond'))
-             ORDER BY last_synced NULLS FIRST
+               AND (
+                 (type = ANY($1::text[])
+                   AND (last_sync_attempt_at IS NULL
+                     OR last_sync_attempt_at < now() - ($2::int * interval '1 millisecond')))
+                 OR
+                 (type = ANY($4::text[])
+                   AND (last_sync_attempt_at IS NULL
+                     OR last_sync_attempt_at < now() - ($5::int * interval '1 millisecond')))
+               )
+             ORDER BY last_sync_attempt_at NULLS FIRST
              LIMIT $3
              FOR UPDATE SKIP LOCKED
           )
         RETURNING id, user_id, type`,
-        [SYNCABLE_TYPES as unknown as string[], staleAfterMs, batchSize]
+        [
+          SYNCABLE_TYPES as unknown as string[], staleAfterMs, batchSize,
+          KEEP_ALIVE_TYPES as unknown as string[], KEEP_ALIVE_AFTER_MS,
+        ]
       );
 
       if (rows.length === 0) return;

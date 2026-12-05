@@ -1,5 +1,10 @@
 import { useState, useEffect } from 'react';
-import { useCalendarIntegrations } from '@/hooks/useCalendarIntegration';
+import {
+  startOAuthConnect,
+  useCalendarIntegrations,
+  type IntegrationSummary,
+  type ManageableIntegrationType,
+} from '@/hooks/useCalendarIntegration';
 import { queryClient } from '@/lib/queryClient';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -9,12 +14,12 @@ import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { CalendarConnect } from '@/components/calendar/CalendarConnect';
+import { CalendarManageDialog } from '@/components/calendar/CalendarManageDialog';
 import { useUser } from '@/context/UserContext';
 import { useToast } from '@/hooks/use-toast';
 import AppHeader from '@/components/layout/AppHeader';
 import Sidebar from '@/components/layout/Sidebar';
 import MobileNavigation from '@/components/layout/MobileNavigation';
-import { CalendarIntegration } from '@shared/schema';
 import { apiRequest } from '@/lib/queryClient';
 import { 
   Video, 
@@ -24,15 +29,119 @@ import {
   Check,
   X,
   Plug,
-  Zap
+  Zap,
+  AlertTriangle
 } from 'lucide-react';
+
+type ConnectionState = 'connected' | 'reconnect' | 'none';
+
+/**
+ * How one integration type stands for this user. "reconnect" means the provider
+ * stopped honouring every connection of that type (expired or revoked token):
+ * the card must not say "Connected" for it.
+ */
+function connectionState(integrations: IntegrationSummary[], type: string): ConnectionState {
+  const rows = integrations.filter(integration => integration.type === type);
+  if (rows.some(integration => integration.isConnected)) return 'connected';
+  if (rows.some(integration => integration.needsReconnect)) return 'reconnect';
+  return 'none';
+}
+
+/** Accounts of a type that need attention while another one is still working. */
+function attentionCount(integrations: IntegrationSummary[], type: string): number {
+  return integrations.filter(
+    integration => integration.type === type &&
+      (integration.needsReconnect || (integration.isConnected && integration.status === 'error'))
+  ).length;
+}
+
+/** The status line and buttons shared by the calendar and Zoom cards. */
+function ConnectionControls({
+  type,
+  integrations,
+  onConnect,
+  onManage,
+  onReconnect,
+}: {
+  type: ManageableIntegrationType;
+  integrations: IntegrationSummary[];
+  onConnect: () => void;
+  onManage: () => void;
+  onReconnect?: () => void;
+}) {
+  const state = connectionState(integrations, type);
+  const attention = state === 'connected' ? attentionCount(integrations, type) : 0;
+
+  return (
+    <div data-testid={`integration-card-${type}`} data-state={state}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center">
+          {state === 'connected' && (
+            <>
+              <Check className="mr-2 h-5 w-5 text-green-500" />
+              <span>Connected</span>
+            </>
+          )}
+          {state === 'reconnect' && (
+            <>
+              <AlertTriangle className="mr-2 h-5 w-5 text-amber-500" />
+              <span>Reconnect needed</span>
+            </>
+          )}
+          {state === 'none' && (
+            <>
+              <X className="mr-2 h-5 w-5 text-red-500" />
+              <span>Not connected</span>
+            </>
+          )}
+        </div>
+        <div className="flex gap-2">
+          {state === 'connected' && (
+            <Button variant="outline" onClick={onManage}>Manage</Button>
+          )}
+          {state === 'reconnect' && (
+            <>
+              <Button variant="ghost" onClick={onManage}>Details</Button>
+              <Button onClick={onReconnect || onConnect}>Reconnect</Button>
+            </>
+          )}
+          {state === 'none' && (
+            <Button onClick={onConnect}>Connect</Button>
+          )}
+        </div>
+      </div>
+      {attention > 0 && (
+        <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+          {attention === 1 ? '1 account needs attention' : `${attention} accounts need attention`} — open Manage.
+        </p>
+      )}
+    </div>
+  );
+}
 
 export default function Integrations() {
   const { user } = useUser();
   const { toast } = useToast();
   const { data: calendarIntegrations, isLoading } = useCalendarIntegrations();
+  const integrations: IntegrationSummary[] = Array.isArray(calendarIntegrations) ? calendarIntegrations : [];
   const [activeTab, setActiveTab] = useState('calendars');
   const [connectDialogType, setConnectDialogType] = useState<'google' | 'outlook' | 'ical' | 'icloud' | null>(null);
+  // "Manage" on a connected integration: the account, its calendars, Disconnect.
+  const [manageDialogType, setManageDialogType] = useState<ManageableIntegrationType | null>(null);
+
+  // Sign in again with the provider. Using the same account refreshes the
+  // existing connection rather than adding a second one.
+  const handleReconnect = async (provider: 'google' | 'outlook' | 'zoom') => {
+    try {
+      await startOAuthConnect(provider);
+    } catch (error) {
+      toast({
+        title: "Could not start the reconnection",
+        description: error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive"
+      });
+    }
+  };
   
   // Integration category modals
   const [showZoomModal, setShowZoomModal] = useState(false);
@@ -64,7 +173,7 @@ export default function Integrations() {
   const handleZoomConnect = async () => {
     try {
       setIsConnectingZoom(true);
-      const response = await fetch('/api/integrations/zoom/auth');
+      const response = await fetch('/api/integrations/zoom/auth', { credentials: 'include' });
       if (!response.ok) {
         const errorData = await response.json();
         throw new Error(errorData.message || 'Failed to start Zoom connection');
@@ -319,27 +428,13 @@ export default function Integrations() {
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
-                      <div className="flex items-center justify-between">
-                        <div>
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'google' && i.isConnected) ? (
-                            <div className="flex items-center">
-                              <Check className="mr-2 h-5 w-5 text-green-500" />
-                              <span>Connected</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center">
-                              <X className="mr-2 h-5 w-5 text-red-500" />
-                              <span>Not connected</span>
-                            </div>
-                          )}
-                        </div>
-                        <Button 
-                          onClick={() => setConnectDialogType('google')}
-                          variant={Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'google' && i.isConnected) ? "outline" : "default"}
-                        >
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'google' && i.isConnected) ? 'Manage' : 'Connect'}
-                        </Button>
-                      </div>
+                      <ConnectionControls
+                        type="google"
+                        integrations={integrations}
+                        onConnect={() => setConnectDialogType('google')}
+                        onManage={() => setManageDialogType('google')}
+                        onReconnect={() => handleReconnect('google')}
+                      />
                     </CardContent>
                   </Card>
                   
@@ -357,27 +452,13 @@ export default function Integrations() {
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
-                      <div className="flex items-center justify-between">
-                        <div>
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'outlook' && i.isConnected) ? (
-                            <div className="flex items-center">
-                              <Check className="mr-2 h-5 w-5 text-green-500" />
-                              <span>Connected</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center">
-                              <X className="mr-2 h-5 w-5 text-red-500" />
-                              <span>Not connected</span>
-                            </div>
-                          )}
-                        </div>
-                        <Button 
-                          onClick={() => setConnectDialogType('outlook')}
-                          variant={Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'outlook' && i.isConnected) ? "outline" : "default"}
-                        >
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'outlook' && i.isConnected) ? 'Manage' : 'Connect'}
-                        </Button>
-                      </div>
+                      <ConnectionControls
+                        type="outlook"
+                        integrations={integrations}
+                        onConnect={() => setConnectDialogType('outlook')}
+                        onManage={() => setManageDialogType('outlook')}
+                        onReconnect={() => handleReconnect('outlook')}
+                      />
                     </CardContent>
                   </Card>
                   
@@ -395,27 +476,12 @@ export default function Integrations() {
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
-                      <div className="flex items-center justify-between">
-                        <div>
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'icloud' && i.isConnected) ? (
-                            <div className="flex items-center">
-                              <Check className="mr-2 h-5 w-5 text-green-500" />
-                              <span>Connected</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center">
-                              <X className="mr-2 h-5 w-5 text-red-500" />
-                              <span>Not connected</span>
-                            </div>
-                          )}
-                        </div>
-                        <Button 
-                          onClick={() => setConnectDialogType('icloud')}
-                          variant={Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'icloud' && i.isConnected) ? "outline" : "default"}
-                        >
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'icloud' && i.isConnected) ? 'Manage' : 'Connect'}
-                        </Button>
-                      </div>
+                      <ConnectionControls
+                        type="icloud"
+                        integrations={integrations}
+                        onConnect={() => setConnectDialogType('icloud')}
+                        onManage={() => setManageDialogType('icloud')}
+                      />
                     </CardContent>
                   </Card>
 
@@ -433,27 +499,12 @@ export default function Integrations() {
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
-                      <div className="flex items-center justify-between">
-                        <div>
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'ical' && i.isConnected) ? (
-                            <div className="flex items-center">
-                              <Check className="mr-2 h-5 w-5 text-green-500" />
-                              <span>Connected</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center">
-                              <X className="mr-2 h-5 w-5 text-red-500" />
-                              <span>Not connected</span>
-                            </div>
-                          )}
-                        </div>
-                        <Button 
-                          onClick={() => setConnectDialogType('ical')}
-                          variant={Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'ical' && i.isConnected) ? "outline" : "default"}
-                        >
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'ical' && i.isConnected) ? 'Manage' : 'Connect'}
-                        </Button>
-                      </div>
+                      <ConnectionControls
+                        type="ical"
+                        integrations={integrations}
+                        onConnect={() => setConnectDialogType('ical')}
+                        onManage={() => setManageDialogType('ical')}
+                      />
                     </CardContent>
                   </Card>
                 </div>
@@ -476,48 +527,20 @@ export default function Integrations() {
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
-                      <div className="flex items-center justify-between">
-                        <div>
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'zoom' && i.isConnected) ? (
-                            <div className="flex items-center">
-                              <Check className="mr-2 h-5 w-5 text-green-500" />
-                              <span>Connected</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center">
-                              <X className="mr-2 h-5 w-5 text-red-500" />
-                              <span>Not connected</span>
-                            </div>
-                          )}
-                        </div>
-                        <Button 
-                          onClick={() => {
-                            const zoomIntegration = Array.isArray(calendarIntegrations) && 
-                              calendarIntegrations.find((i: CalendarIntegration) => i.type === 'zoom' && i.isConnected);
-                            
-                            if (zoomIntegration) {
-                              // Would open Zoom settings or disconnect dialog in a real implementation
-                              toast({
-                                title: "Manage Zoom",
-                                description: "This would allow you to manage your Zoom integration"
-                              });
-                            } else {
-                              setShowZoomModal(true);
-                            }
-                          }}
-                          variant={Array.isArray(calendarIntegrations) && 
-                            calendarIntegrations.some((i: CalendarIntegration) => i.type === 'zoom' && i.isConnected) 
-                              ? "outline" : "default"}
-                        >
-                          {Array.isArray(calendarIntegrations) && 
-                            calendarIntegrations.some((i: CalendarIntegration) => i.type === 'zoom' && i.isConnected) 
-                              ? 'Manage' : 'Connect'}
-                        </Button>
-                      </div>
+                      <ConnectionControls
+                        type="zoom"
+                        integrations={integrations}
+                        onConnect={() => setShowZoomModal(true)}
+                        onManage={() => setManageDialogType('zoom')}
+                        onReconnect={() => handleReconnect('zoom')}
+                      />
                     </CardContent>
                   </Card>
                   
-                  {/* Google Meet Integration Card */}
+                  {/* Google Meet Integration Card. Meet has no connection of its
+                      own: links are created through the connected Google Calendar,
+                      which is what the booking-link form's "Google Meet" meeting
+                      type and "Google Meet Auto-Link" toggle rely on. */}
                   <Card>
                     <CardHeader className="pb-3">
                       <CardTitle className="flex items-center">
@@ -531,17 +554,50 @@ export default function Integrations() {
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <div className="flex items-center">
-                            <X className="mr-2 h-5 w-5 text-red-500" />
-                            <span>Not connected</span>
-                          </div>
-                        </div>
-                        <Button disabled>
-                          Coming Soon
-                        </Button>
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2"
+                        data-testid="integration-card-google-meet"
+                        data-state={connectionState(integrations, 'google')}
+                      >
+                        {connectionState(integrations, 'google') === 'connected' ? (
+                          <>
+                            <div className="flex items-center">
+                              <Check className="mr-2 h-5 w-5 text-green-500" />
+                              <span>Ready</span>
+                            </div>
+                            <Button variant="outline" onClick={() => setManageDialogType('google')}>
+                              Manage
+                            </Button>
+                          </>
+                        ) : connectionState(integrations, 'google') === 'reconnect' ? (
+                          <>
+                            <div className="flex items-center">
+                              <AlertTriangle className="mr-2 h-5 w-5 text-amber-500" />
+                              <span>Reconnect needed</span>
+                            </div>
+                            <Button onClick={() => handleReconnect('google')}>
+                              Reconnect Google
+                            </Button>
+                          </>
+                        ) : (
+                          <>
+                            <div className="flex items-center">
+                              <X className="mr-2 h-5 w-5 text-red-500" />
+                              <span>Not connected</span>
+                            </div>
+                            <Button onClick={() => setConnectDialogType('google')}>
+                              Connect Google
+                            </Button>
+                          </>
+                        )}
                       </div>
+                      <p className="mt-2 text-xs text-neutral-500 dark:text-slate-400">
+                        {connectionState(integrations, 'google') === 'connected'
+                          ? 'Uses your connected Google Calendar. Choose "Google Meet" as the meeting type, or turn on "Google Meet Auto-Link", on a booking link.'
+                          : connectionState(integrations, 'google') === 'reconnect'
+                            ? 'Works through Google Calendar — reconnect it to keep adding Meet links to your bookings.'
+                            : 'Works through Google Calendar — connect it to add Meet links to your bookings.'}
+                      </p>
                     </CardContent>
                   </Card>
                   
@@ -756,7 +812,7 @@ export default function Integrations() {
                     <CardContent>
                       <div className="flex items-center justify-between">
                         <div>
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'zapier' && i.isConnected) ? (
+                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some(i => i.type === 'zapier' && i.isConnected) ? (
                             <div className="flex items-center">
                               <Check className="mr-2 h-5 w-5 text-green-500" />
                               <span>Connected</span>
@@ -770,9 +826,9 @@ export default function Integrations() {
                         </div>
                         <Button 
                           onClick={() => setShowZapierModal(true)}
-                          variant={Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'zapier' && i.isConnected) ? "outline" : "default"}
+                          variant={Array.isArray(calendarIntegrations) && calendarIntegrations.some(i => i.type === 'zapier' && i.isConnected) ? "outline" : "default"}
                         >
-                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some((i: CalendarIntegration) => i.type === 'zapier' && i.isConnected) ? 'Manage' : 'Connect'}
+                          {Array.isArray(calendarIntegrations) && calendarIntegrations.some(i => i.type === 'zapier' && i.isConnected) ? 'Manage' : 'Connect'}
                         </Button>
                       </div>
                     </CardContent>
@@ -857,6 +913,26 @@ export default function Integrations() {
         </main>
       </div>
       
+      {/* Manage a connected integration */}
+      {manageDialogType && (
+        <CalendarManageDialog
+          type={manageDialogType}
+          open={Boolean(manageDialogType)}
+          onOpenChange={(open) => {
+            if (!open) setManageDialogType(null);
+          }}
+          onConnectAnother={() => {
+            const type = manageDialogType;
+            setManageDialogType(null);
+            if (type === 'zoom') {
+              setShowZoomModal(true);
+            } else {
+              setConnectDialogType(type);
+            }
+          }}
+        />
+      )}
+
       {/* Calendar Connect Dialogs */}
       {connectDialogType && (
         <CalendarConnect

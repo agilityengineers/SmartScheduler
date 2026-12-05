@@ -39,6 +39,10 @@ export async function initializeDatabase(): Promise<void> {
     // swap for databases created when the column carried a global UNIQUE.
     await scopeBookingLinkSlugToOwner();
 
+    // One row per connected calendar account, a working primary, and the
+    // bookkeeping columns the sync poller needs. Idempotent.
+    await ensureCalendarIntegrationIntegrity();
+
     // Initialize default data if needed
     await initDefaultData();
     
@@ -184,6 +188,152 @@ async function scopeBookingLinkSlugToOwner(): Promise<void> {
   }
 }
 
+/**
+ * Repairs calendar_integrations and adds what the sync code relies on.
+ *
+ * Exported so it can be exercised directly (server/tests/calendarIntegrationDbTest.ts).
+ *
+ * 1. Columns. last_sync_attempt_at is the poller's claim stamp - it used to
+ *    borrow last_synced, which made unread calendars look freshly synced.
+ *    The others exist on databases created by createTables() but not on ones
+ *    created from migrations/0000_initial.sql.
+ *
+ * 2. Duplicates. Reconnecting used to append a row each time, so one Google
+ *    account could hold several rows for the same calendar: typically an old
+ *    disconnected one that kept is_primary (and all the synced events) and a
+ *    newer connected one that nothing ever read. Each group is merged into its
+ *    best row - connected first, then one that can still refresh, then the most
+ *    recently synced. Events and the user's default-calendar setting are moved
+ *    across, not dropped.
+ *
+ * 3. Primary. Where a user has a connected calendar of a type, is_primary sits
+ *    on a connected one.
+ *
+ * 4. Status. Rows that were disconnected before the status column was used are
+ *    labelled, so the UI can tell "reconnect needed" (we still hold a refresh
+ *    token: the provider cut us off) from "the user disconnected this".
+ *
+ * 5. A unique index so the duplicates cannot come back. Rows that never learned
+ *    their real calendar id ('primary') are left out: two of those may well be
+ *    two different accounts.
+ */
+export async function ensureCalendarIntegrationIntegrity(): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query(`
+      ALTER TABLE calendar_integrations ADD COLUMN IF NOT EXISTS last_sync_attempt_at TIMESTAMP;
+      ALTER TABLE calendar_integrations ADD COLUMN IF NOT EXISTS settings JSONB DEFAULT '{}';
+      ALTER TABLE calendar_integrations ADD COLUMN IF NOT EXISTS status TEXT;
+      ALTER TABLE calendar_integrations ADD COLUMN IF NOT EXISTS scope TEXT;
+      ALTER TABLE calendar_integrations ADD COLUMN IF NOT EXISTS error TEXT;
+    `);
+
+    await client.query('BEGIN');
+
+    const { rows: duplicates } = await client.query(`
+      SELECT id, keep_id, is_primary FROM (
+        SELECT id, is_primary,
+               first_value(id) OVER w AS keep_id,
+               row_number() OVER w AS rn
+          FROM calendar_integrations
+         WHERE type IN ('google', 'outlook', 'zoom')
+           AND calendar_id IS NOT NULL
+           AND calendar_id NOT IN ('', 'primary', 'calendar')
+        WINDOW w AS (
+          PARTITION BY user_id, type, calendar_id
+          ORDER BY is_connected DESC NULLS LAST,
+                   (refresh_token IS NOT NULL) DESC,
+                   last_synced DESC NULLS LAST,
+                   id DESC
+        )
+      ) ranked
+      WHERE rn > 1
+    `);
+
+    for (const { id, keep_id: keepId, is_primary: wasPrimary } of duplicates) {
+      // An event both rows imported would otherwise show up twice under the survivor.
+      await client.query(
+        `DELETE FROM events
+          WHERE calendar_integration_id = $1
+            AND external_id IS NOT NULL
+            AND external_id IN (
+              SELECT external_id FROM events
+               WHERE calendar_integration_id = $2 AND external_id IS NOT NULL
+            )`,
+        [id, keepId]
+      );
+      const moved = await client.query(
+        `UPDATE events SET calendar_integration_id = $2 WHERE calendar_integration_id = $1`,
+        [id, keepId]
+      );
+      await client.query(
+        `UPDATE settings SET default_calendar_integration_id = $2 WHERE default_calendar_integration_id = $1`,
+        [id, keepId]
+      );
+      if (wasPrimary) {
+        await client.query(`UPDATE calendar_integrations SET is_primary = true WHERE id = $1`, [keepId]);
+      }
+      await client.query(`DELETE FROM calendar_integrations WHERE id = $1`, [id]);
+      console.log(
+        `🧹 Merged duplicate calendar integration ${id} into ${keepId} (${moved.rowCount} event(s) moved)`
+      );
+    }
+
+    // Exactly one primary per user and type, on a connected row when there is one.
+    const repaired = await client.query(`
+      WITH pick AS (
+        SELECT DISTINCT ON (user_id, type) user_id, type, id
+          FROM calendar_integrations
+         WHERE is_connected = true
+         ORDER BY user_id, type, is_primary DESC NULLS LAST, id ASC
+      )
+      UPDATE calendar_integrations ci
+         SET is_primary = (ci.id = pick.id)
+        FROM pick
+       WHERE ci.user_id = pick.user_id
+         AND ci.type = pick.type
+         AND COALESCE(ci.is_primary, false) <> (ci.id = pick.id)
+    `);
+    if (repaired.rowCount) {
+      console.log(`🧹 Moved the primary flag onto a connected calendar for ${repaired.rowCount} row(s)`);
+    }
+
+    await client.query(`
+      UPDATE calendar_integrations
+         SET status = 'reconnect_required',
+             error = COALESCE(error, 'The saved authorization expired or was revoked. Reconnect to restore access.')
+       WHERE COALESCE(is_connected, false) = false
+         AND status IS NULL
+         AND refresh_token IS NOT NULL
+         AND type IN ('google', 'outlook', 'zoom');
+
+      UPDATE calendar_integrations
+         SET status = 'disconnected'
+       WHERE COALESCE(is_connected, false) = false
+         AND status IS NULL
+         AND refresh_token IS NULL
+         AND type IN ('google', 'outlook', 'zoom');
+    `);
+
+    await client.query('COMMIT');
+
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_integrations_user_type_calendar
+        ON calendar_integrations(user_id, type, calendar_id)
+        WHERE type IN ('google', 'outlook', 'zoom')
+          AND calendar_id IS NOT NULL
+          AND calendar_id NOT IN ('', 'primary', 'calendar');
+    `);
+
+    console.log('✅ Calendar integrations checked (duplicates merged, primary repaired)');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('⚠️ Error repairing calendar integrations (continuing):', error);
+  } finally {
+    client.release();
+  }
+}
+
 // Create tables in the database
 async function createTables(): Promise<void> {
   try {
@@ -236,6 +386,7 @@ async function createTables(): Promise<void> {
         expires_at TIMESTAMP,
         calendar_id TEXT,
         last_synced TIMESTAMP,
+        last_sync_attempt_at TIMESTAMP,
         settings JSONB DEFAULT '{}',
         status TEXT,
         scope TEXT,

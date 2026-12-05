@@ -217,7 +217,9 @@ export async function createBookingCalendarEvent(
   }
 
   try {
-    if (!await service.isAuthenticated()) {
+    // Check the calendar we resolved, not whichever one is the default: they
+    // differ as soon as the host has more than one connection.
+    if (!await service.isAuthenticated(target.integrationId)) {
       const degradedReason =
         `${target.type} calendar for user ${details.hostUserId} is not authenticated`;
       console.warn(`[bookingCalendar] ${degradedReason}; storing a local event only`);

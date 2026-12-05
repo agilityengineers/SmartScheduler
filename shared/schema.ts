@@ -135,13 +135,20 @@ export const calendarIntegrations = pgTable("calendar_integrations", {
   refreshToken: text("refresh_token"),
   expiresAt: timestamp("expires_at"),
   calendarId: text("calendar_id"),
+  // Stamped only after a sync actually fetched from the provider. A row whose
+  // lastSynced keeps moving is therefore proof the calendar is being read.
   lastSynced: timestamp("last_synced"),
+  // Stamped when the background poller picks the row up, successful or not.
+  // The poller backs off on this, never on lastSynced.
+  lastSyncAttemptAt: timestamp("last_sync_attempt_at"),
   isConnected: boolean("is_connected").default(false),
   isPrimary: boolean("is_primary").default(false), // To mark the primary calendar for each type
   webhookUrl: text("webhook_url"), // For webhook-based integrations like Zapier
   apiKey: text("api_key"), // For API key based integrations
   metadata: jsonb("metadata"), // Additional metadata for integrations (e.g., OAuth type for Zoom)
+  // Per-connection calendar selection: { conflictCalendarIds: string[], writeCalendarId: string }
   settings: jsonb("settings"),
+  // 'active' | 'reconnect_required' | 'error' | 'disconnected' (see server/utils/integrationTokens.ts)
   status: text("status"),
   scope: text("scope"),
   error: text("error"),

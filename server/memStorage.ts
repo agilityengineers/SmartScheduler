@@ -433,6 +433,7 @@ export class MemStorage implements IStorage {
       expiresAt: integration.expiresAt ?? null,
       calendarId: integration.calendarId ?? null,
       lastSynced: integration.lastSynced ?? null,
+      lastSyncAttemptAt: null,
       isConnected: integration.isConnected ?? false,
       isPrimary: integration.isPrimary ?? false,
       webhookUrl: integration.webhookUrl ?? null,

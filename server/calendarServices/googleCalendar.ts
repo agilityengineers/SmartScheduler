@@ -1,15 +1,25 @@
 import { Event, InsertEvent, CalendarIntegration } from '@shared/schema';
 import { storage } from '../storage';
-import { 
-  createGoogleOAuth2Client, 
-  generateGoogleAuthUrl, 
+import {
+  createGoogleOAuth2Client,
+  generateGoogleAuthUrl,
   getGoogleTokens,
-  refreshGoogleAccessToken,
   revokeGoogleToken
 } from '../utils/oauthUtils';
-import { google } from 'googleapis';
+import { google, calendar_v3 } from 'googleapis';
 import * as crypto from 'crypto';
-import { markCalendarDisconnected } from '../utils/calendarDisconnectNotifier';
+import {
+  IntegrationStatus,
+  ReconnectRequiredError,
+  ensureFreshAccessToken,
+  withIntegrationAuth,
+  recordSyncSuccess,
+  recordSyncFailure,
+  getCalendarSelection,
+  describeProviderError,
+  type ProviderCalendar,
+  type CalendarSyncResult,
+} from '../utils/integrationTokens';
 
 export class GoogleCalendarService {
   private userId: number;
@@ -22,144 +32,151 @@ export class GoogleCalendarService {
   async initialize(integrationId?: number): Promise<boolean> {
     if (integrationId) {
       // If integrationId is provided, initialize that specific integration
-      this.integration = await storage.getCalendarIntegration(integrationId);
-      return !!this.integration && 
-             this.integration.userId === this.userId && 
-             this.integration.type === 'google' && 
-             !!this.integration.isConnected;
-    } else {
-      // Default to the primary integration
-      const integrations = await storage.getCalendarIntegrations(this.userId);
-      this.integration = integrations.find(i => i.type === 'google' && i.isPrimary);
-      
-      // If no primary found, try to use any google integration
-      if (!this.integration) {
-        this.integration = integrations.find(i => i.type === 'google');
-      }
-      
-      return !!this.integration && !!this.integration.isConnected;
-    }
-  }
-
-  async isAuthenticated(integrationId?: number): Promise<boolean> {
-    if (integrationId) {
-      // Check if the specific integration is authenticated
       const integration = await storage.getCalendarIntegration(integrationId);
-      return !!integration && 
-             integration.userId === this.userId && 
-             integration.type === 'google' && 
-             !!integration.isConnected;
+      const valid = !!integration &&
+        integration.userId === this.userId &&
+        integration.type === 'google';
+      this.integration = valid ? integration : undefined;
+      return valid && !!integration!.isConnected;
     }
-    
-    // Otherwise check the current integration
-    if (!this.integration) {
-      await this.initialize();
-    }
-    
-    // Check if token needs to be refreshed
-    if (this.integration && this.integration.isConnected) {
-      if (this.integration.expiresAt && new Date(this.integration.expiresAt) < new Date()) {
-        try {
-          // Token has expired, refresh it
-          if (this.integration.refreshToken) {
-            const credentials = await refreshGoogleAccessToken(this.integration.refreshToken);
-            
-            // Update the integration with new tokens
-            if (credentials.access_token) {
-              await storage.updateCalendarIntegration(this.integration.id, {
-                accessToken: credentials.access_token,
-                refreshToken: credentials.refresh_token || this.integration.refreshToken,
-                expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-              });
-            }
-          } else {
-            // No refresh token available; mark disconnected and notify the user.
-            await markCalendarDisconnected(this.integration, 'no refresh token available');
-            return false;
-          }
-        } catch (error) {
-          console.error('Failed to refresh Google token:', error);
-          // Can't refresh (token revoked/expired); mark disconnected and notify
-          // the user so calendar sync doesn't fail silently.
-          await markCalendarDisconnected(this.integration, 'authorization expired or was revoked');
-          return false;
-        }
-      }
-    }
-    
+
+    // No id given: use a connection that works. The primary first, but never a
+    // disconnected primary while a connected calendar sits next to it - that
+    // sent every caller to a dead token and made sync a silent no-op.
+    const rows = (await storage.getCalendarIntegrations(this.userId)).filter(i => i.type === 'google');
+    this.integration =
+      rows.find(i => i.isPrimary && i.isConnected) ||
+      rows.find(i => i.isConnected) ||
+      rows.find(i => i.isPrimary) ||
+      rows[0];
+
     return !!this.integration && !!this.integration.isConnected;
   }
 
-  async getAuthUrl(originDomain?: string): Promise<string> {
-    return generateGoogleAuthUrl(undefined, originDomain);
+  /**
+   * True when the integration (the given one, or the default) is connected and
+   * holds a usable access token, refreshing it first if it has expired.
+   */
+  async isAuthenticated(integrationId?: number): Promise<boolean> {
+    if (integrationId) {
+      if (!await this.initialize(integrationId)) return false;
+    } else if (!this.integration) {
+      await this.initialize();
+    }
+
+    if (!this.integration || !this.integration.isConnected) {
+      return false;
+    }
+
+    try {
+      this.integration = await ensureFreshAccessToken(this.integration);
+      return true;
+    } catch (error) {
+      // A dead grant has already been recorded on the row (and the user told);
+      // anything else is transient and has been written to the row's error.
+      console.error(
+        `[GoogleCalendarService] Integration ${this.integration.id} is not usable:`,
+        error instanceof Error ? error.message : error
+      );
+      return false;
+    }
   }
 
-  async handleAuthCallback(code: string, calendarId: string = 'primary', name: string = 'Google Calendar', originDomain?: string): Promise<CalendarIntegration> {
+  async getAuthUrl(state: string, originDomain?: string): Promise<string> {
+    return generateGoogleAuthUrl(state, originDomain);
+  }
+
+  async handleAuthCallback(code: string, calendarId: string = 'primary', name?: string, originDomain?: string): Promise<CalendarIntegration> {
     // Exchange the authorization code for tokens
     const tokens = await getGoogleTokens(code, originDomain);
-    
+
+    // Google's consent screen lets people untick individual permissions. Without
+    // calendar access every later call would 403, so stop here with something
+    // the user can act on instead of saving a connection that cannot work.
+    const granted = (tokens.scope || '').split(' ').filter(Boolean);
+    const hasCalendarAccess = granted.some(
+      scope => scope.endsWith('/auth/calendar.events') || scope.endsWith('/auth/calendar')
+    );
+    if (granted.length > 0 && !hasCalendarAccess) {
+      throw new Error(
+        'Calendar access was not granted. Connect again and leave the calendar permissions ' +
+        "ticked on Google's consent screen."
+      );
+    }
+
     // Determine when the token expires
     const expiresAt = new Date(tokens.expiry_date || Date.now() + 3600 * 1000);
-    
+
     // Get the access token and refresh token
     const accessToken = tokens.access_token || '';
     const refreshToken = tokens.refresh_token || '';
-    
-    // Get calendar name and ID if not provided
-    if (calendarId === 'primary' || !name) {
+
+    const accountEmail = this.emailFromIdToken(tokens.id_token);
+
+    // Resolve the account's own calendar. Its id is what identifies this
+    // connection, so reconnecting the same account lands on the same row.
+    if (calendarId === 'primary') {
       try {
-        // Initialize the OAuth2 client with the tokens
-        const oauth2Client = createGoogleOAuth2Client();
-        oauth2Client.setCredentials(tokens);
-        
-        // Create Calendar client
+        const oauth2Client = createGoogleOAuth2Client(originDomain);
+        oauth2Client.setCredentials({ access_token: accessToken });
         const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
-        
-        // Get calendar list to find the primary calendar
+
         const calendarList = await calendar.calendarList.list();
-        
-        if (calendarList.data.items && calendarList.data.items.length > 0) {
-          const primaryCalendar = calendarList.data.items.find(c => c.primary) || calendarList.data.items[0];
-          
-          if (primaryCalendar) {
-            calendarId = primaryCalendar.id || 'primary';
-            name = name || primaryCalendar.summary || 'Google Calendar';
-          }
+        const items = calendarList.data.items || [];
+        const primaryCalendar = items.find(c => c.primary) || items[0];
+        if (primaryCalendar?.id) {
+          calendarId = primaryCalendar.id;
         }
       } catch (error) {
-        console.error('Error fetching Google calendar details:', error);
-        // Continue with default values if there was an error
+        console.error('Error fetching Google calendar details:', describeProviderError(error));
+      }
+
+      // A Google account's primary calendar id is its email address, so the id
+      // token gives the same answer when the calendar list could not be read.
+      if (calendarId === 'primary' && accountEmail) {
+        calendarId = accountEmail;
       }
     }
+
+    const existing = (await storage.getCalendarIntegrations(this.userId))
+      .filter(i => i.type === 'google');
+    // One row per Google account: reuse the row for this calendar id, or adopt a
+    // legacy row that never learned which account it was for.
+    const match =
+      existing.find(i => i.calendarId === calendarId) ||
+      existing.find(i => !i.calendarId || i.calendarId === 'primary');
 
     const fields = {
       userId: this.userId,
       type: 'google',
-      name: name,
+      name: name || match?.name || accountEmail || 'Google Calendar',
       accessToken,
       // Google only returns a refresh token on the first consent for a client.
       // Never overwrite a stored one with an empty value on reconnect, or the
       // integration silently loses the ability to refresh.
       ...(refreshToken ? { refreshToken } : {}),
       expiresAt,
-      calendarId: calendarId,
-      lastSynced: new Date(),
+      calendarId,
       isConnected: true,
+      status: IntegrationStatus.ACTIVE,
+      error: null,
+      scope: tokens.scope || null,
+      metadata: {
+        ...((match?.metadata as Record<string, unknown> | null) || {}),
+        accountEmail: accountEmail || (calendarId.includes('@') ? calendarId : null),
+      },
     };
-
-    // Reconnecting the same Google calendar used to append a new row each time,
-    // leaving the user with a pile of duplicate calendar cards. Reuse the row
-    // for this calendar id when one already exists.
-    const existing = (await storage.getCalendarIntegrations(this.userId))
-      .filter(i => i.type === 'google');
-    const match = existing.find(i => i.calendarId === calendarId);
 
     let integration: CalendarIntegration | undefined;
     if (match) {
       console.log(`[GoogleCalendarService] Reconnecting existing integration ${match.id} (${calendarId})`);
       integration = await storage.updateCalendarIntegration(match.id, fields as any);
     } else {
-      integration = await storage.createCalendarIntegration({ ...fields, refreshToken, isPrimary: false } as any);
+      const created = await storage.createCalendarIntegration({ ...fields, refreshToken, isPrimary: false } as any);
+      // status/scope are not part of the insert shape; set them explicitly.
+      integration = await storage.updateCalendarIntegration(created.id, {
+        status: fields.status, error: null, scope: fields.scope,
+      }) ?? created;
     }
 
     // Return the non-null integration or throw an error
@@ -169,6 +186,78 @@ export class GoogleCalendarService {
 
     this.integration = integration;
     return integration;
+  }
+
+  /** Reads the account email out of the id token Google returns with the 'email' scope. */
+  private emailFromIdToken(idToken?: string | null): string | null {
+    if (!idToken) return null;
+    try {
+      const payload = JSON.parse(Buffer.from(idToken.split('.')[1], 'base64url').toString('utf8'));
+      return typeof payload.email === 'string' ? payload.email : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Runs a Calendar API call for one integration with a valid token.
+   *
+   * The client is given the access token only. Refreshing is integrationTokens'
+   * job, so a new token is always saved and a dead grant is always recorded -
+   * googleapis' built-in refresh did neither.
+   */
+  private call<T>(
+    integration: CalendarIntegration,
+    fn: (calendar: calendar_v3.Calendar) => Promise<T>
+  ): Promise<T> {
+    return withIntegrationAuth(integration, fresh => {
+      const oauth2Client = createGoogleOAuth2Client();
+      oauth2Client.setCredentials({ access_token: fresh.accessToken });
+      return fn(google.calendar({ version: 'v3', auth: oauth2Client }));
+    });
+  }
+
+  private isNotFound(error: any): boolean {
+    const status = error?.response?.status ?? error?.code;
+    return status === 404 || status === 410;
+  }
+
+  /** Calendars an event of this connection may live on, most likely first. */
+  private candidateCalendarIds(integration: CalendarIntegration): string[] {
+    const selection = getCalendarSelection(integration);
+    return Array.from(new Set([
+      selection.writeCalendarId,
+      integration.calendarId || 'primary',
+      ...selection.conflictCalendarIds,
+    ]));
+  }
+
+  private async locateEvent(integration: CalendarIntegration, externalId: string) {
+    for (const calendarId of this.candidateCalendarIds(integration)) {
+      try {
+        const response = await this.call(integration, calendar =>
+          calendar.events.get({ calendarId, eventId: externalId })
+        );
+        return { calendarId, googleEvent: response.data };
+      } catch (error) {
+        if (!this.isNotFound(error)) throw error;
+      }
+    }
+    return null;
+  }
+
+  private async removeRemoteEvent(integration: CalendarIntegration, externalId: string): Promise<void> {
+    for (const calendarId of this.candidateCalendarIds(integration)) {
+      try {
+        await this.call(integration, calendar =>
+          calendar.events.delete({ calendarId, eventId: externalId })
+        );
+        return;
+      } catch (error) {
+        // Not on this calendar (or already gone) - try the next one.
+        if (!this.isNotFound(error)) throw error;
+      }
+    }
   }
 
   async listEvents(startDate: Date, endDate: Date, integrationId?: number): Promise<Event[]> {
@@ -248,52 +337,9 @@ export class GoogleCalendarService {
       event.calendarIntegrationId = integration.id;
     }
     
-    // Create OAuth2 client with the integration's credentials
-    const oauth2Client = createGoogleOAuth2Client();
-    
-    // Check if token needs refreshing
-    if (integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[GoogleCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-        
-        const credentials = await refreshGoogleAccessToken(integration.refreshToken);
-        
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-          
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[GoogleCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Google Calendar token');
-      }
-    }
-    
-    // Set credentials from the integration
-    oauth2Client.setCredentials({
-      access_token: integration.accessToken,
-      refresh_token: integration.refreshToken,
-      expiry_date: integration.expiresAt ? integration.expiresAt.getTime() : undefined
-    });
-    
-    // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
-    
-    // Prepare the event for Google Calendar API
-    const calendarId = integration.calendarId || 'primary';
+    // Bookings go to the calendar picked under "Add bookings to" in Manage -
+    // the account's own calendar unless the user chose another.
+    const calendarId = getCalendarSelection(integration).writeCalendarId;
     console.log('[GoogleCalendarService] Using calendar ID:', calendarId);
     
     // Convert our event model to Google Calendar event format
@@ -373,16 +419,16 @@ export class GoogleCalendarService {
         : undefined
     };
     
-    console.log('[GoogleCalendarService] Creating event in Google Calendar:', JSON.stringify(googleEvent, null, 2));
+    console.log('[GoogleCalendarService] Creating event in Google Calendar:', googleEvent.summary);
     
     try {
       // Call the Google Calendar API to create the event
-      const response = await calendar.events.insert({
+      const response = await this.call(integration, calendar => calendar.events.insert({
         calendarId,
         requestBody: googleEvent,
         conferenceDataVersion: (options.createMeetLink || event.meetingUrl) ? 1 : 0,
         sendUpdates: options.sendUpdates
-      });
+      }));
       
       console.log('[GoogleCalendarService] Event created successfully with ID:', response.data.id);
       
@@ -414,11 +460,13 @@ export class GoogleCalendarService {
 
       return createdEvent;
     } catch (error: any) {
-      console.error('[GoogleCalendarService] Error creating event in Google Calendar:', error);
-      if (error.response) {
-        console.error('[GoogleCalendarService] Error response:', error.response.data);
-      }
-      throw new Error('Failed to create event in Google Calendar');
+      console.error(
+        '[GoogleCalendarService] Error creating event in Google Calendar:',
+        describeProviderError(error)
+      );
+      // Keep the reason when the connection itself is dead, so the caller can say so.
+      if (error instanceof ReconnectRequiredError) throw error;
+      throw new Error(`Failed to create event in Google Calendar: ${describeProviderError(error)}`);
     }
   }
 
@@ -467,64 +515,18 @@ export class GoogleCalendarService {
       return storage.updateEvent(eventId, event);
     }
     
-    // Create OAuth2 client with the integration's credentials
-    const oauth2Client = createGoogleOAuth2Client();
-    
-    // Check if token needs refreshing
-    if (integration && integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[GoogleCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-        
-        const credentials = await refreshGoogleAccessToken(integration.refreshToken);
-        
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-          
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[GoogleCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Google Calendar token');
-      }
+    const target = integration ?? this.integration;
+    if (!target) {
+      throw new Error('Not authenticated with Google Calendar');
     }
-    
-    // Set credentials from the integration
-    if (integration) {
-      oauth2Client.setCredentials({
-        access_token: integration.accessToken,
-        refresh_token: integration.refreshToken,
-        expiry_date: integration.expiresAt ? integration.expiresAt.getTime() : undefined
-      });
-    }
-    
-    // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
-    
-    // Prepare the event for Google Calendar API
-    const calendarId = integration ? (integration.calendarId || 'primary') : 'primary';
-    console.log('[GoogleCalendarService] Using calendar ID:', calendarId);
     
     try {
-      // First get the current event from Google Calendar
-      const response = await calendar.events.get({
-        calendarId,
-        eventId: existingEvent.externalId
-      });
-      
-      const googleEvent = response.data;
+      // Find the event on whichever of this connection's calendars holds it
+      const located = await this.locateEvent(target, existingEvent.externalId);
+      if (!located) {
+        throw new Error('Event no longer exists in Google Calendar');
+      }
+      const { calendarId, googleEvent } = located;
       
       // Update the Google Calendar event with the new data
       if (event.title) {
@@ -566,11 +568,12 @@ export class GoogleCalendarService {
       }
       
       // Call the Google Calendar API to update the event
-      const updateResponse = await calendar.events.update({
+      const externalId = existingEvent.externalId;
+      const updateResponse = await this.call(target, calendar => calendar.events.update({
         calendarId,
-        eventId: existingEvent.externalId,
+        eventId: externalId,
         requestBody: googleEvent
-      });
+      }));
       
       console.log('[GoogleCalendarService] Event updated successfully:', updateResponse.data.id);
     } catch (error: any) {
@@ -624,69 +627,19 @@ export class GoogleCalendarService {
       return storage.deleteEvent(eventId);
     }
     
-    // Create OAuth2 client with the integration's credentials
-    const oauth2Client = createGoogleOAuth2Client();
-    
-    // Check if token needs refreshing
-    if (integration && integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[GoogleCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-        
-        const credentials = await refreshGoogleAccessToken(integration.refreshToken);
-        
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-          
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[GoogleCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Google Calendar token');
-      }
+    const target = integration ?? this.integration;
+    if (!target) {
+      throw new Error('Not authenticated with Google Calendar');
     }
-    
-    // Set credentials from the integration
-    if (integration) {
-      oauth2Client.setCredentials({
-        access_token: integration.accessToken,
-        refresh_token: integration.refreshToken,
-        expiry_date: integration.expiresAt ? integration.expiresAt.getTime() : undefined
-      });
-    }
-    
-    // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
-    
-    // Prepare the event for Google Calendar API
-    const calendarId = integration ? (integration.calendarId || 'primary') : 'primary';
-    console.log('[GoogleCalendarService] Using calendar ID:', calendarId);
     
     try {
-      // Call the Google Calendar API to delete the event
-      await calendar.events.delete({
-        calendarId,
-        eventId: existingEvent.externalId
-      });
-      
+      await this.removeRemoteEvent(target, existingEvent.externalId);
       console.log('[GoogleCalendarService] Event deleted successfully from Google Calendar');
     } catch (error: any) {
-      console.error('[GoogleCalendarService] Error deleting event from Google Calendar:', error);
-      if (error.response) {
-        console.error('[GoogleCalendarService] Error response:', error.response.data);
-      }
+      console.error(
+        '[GoogleCalendarService] Error deleting event from Google Calendar:',
+        describeProviderError(error)
+      );
       console.warn('[GoogleCalendarService] Continuing with local delete despite Google Calendar API error');
     }
     
@@ -702,122 +655,94 @@ export class GoogleCalendarService {
     return new Date(dateValue);
   }
   
-  async syncEvents(integrationId?: number): Promise<void> {
-    console.log('[GoogleCalendarService] Syncing events with Google Calendar');
-    
-    let integration;
-    
+  async syncEvents(integrationId?: number): Promise<CalendarSyncResult> {
+    let integration: CalendarIntegration | undefined;
+
     if (integrationId) {
       // If integrationId is provided, sync that specific integration
       integration = await storage.getCalendarIntegration(integrationId);
-      
+
       if (!integration || integration.userId !== this.userId || integration.type !== 'google') {
         throw new Error('Invalid calendar integration ID');
       }
-      
+
       if (!integration.isConnected) {
         throw new Error('Calendar is not connected');
       }
-    }
-    else {
+    } else {
       // Otherwise sync the current integration
       if (!await this.isAuthenticated()) {
         throw new Error('Not authenticated with Google Calendar');
       }
-  
-      if (!this.integration) {
-        throw new Error('No active Google Calendar integration');
-      }
-      
       integration = this.integration;
     }
-    
-    // Create OAuth2 client with the integration's credentials
-    const oauth2Client = createGoogleOAuth2Client();
-    
-    // Check if token needs refreshing
-    if (integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[GoogleCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-        
-        const credentials = await refreshGoogleAccessToken(integration.refreshToken);
-        
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-          
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[GoogleCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Google Calendar token');
-      }
+
+    if (!integration) {
+      throw new Error('No active Google Calendar integration');
     }
-    
-    // Set credentials from the integration
-    oauth2Client.setCredentials({
-      access_token: integration.accessToken,
-      refresh_token: integration.refreshToken,
-      expiry_date: integration.expiresAt ? integration.expiresAt.getTime() : undefined
-    });
-    
-    // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
-    
-    // Prepare the event for Google Calendar API
-    const calendarId = integration.calendarId || 'primary';
-    console.log('[GoogleCalendarService] Using calendar ID:', calendarId);
-    
+    const target = integration;
+
     // Set sync window to last 30 days and next 90 days
     const timeMin = new Date();
     timeMin.setDate(timeMin.getDate() - 30); // 30 days in the past
-    
+
     const timeMax = new Date();
     timeMax.setDate(timeMax.getDate() + 90); // 90 days in the future
-    
+
     try {
-      // Page through the whole window. events.list caps a page at 2500 items, so
-      // a busy calendar silently lost everything past the first page when only
-      // one request was made.
+      // Every calendar ticked under "Check for conflicts" in Manage. The account's
+      // own calendar when nothing has been chosen.
+      const { conflictCalendarIds } = getCalendarSelection(target);
+      console.log(
+        `[GoogleCalendarService] Syncing integration ${target.id} - calendars: ${conflictCalendarIds.join(', ')}`
+      );
+
       const googleEvents: any[] = [];
-      let pageToken: string | undefined = undefined;
-      let cancelledCount = 0;
+      let calendarsFetched = 0;
 
-      do {
-        const response: any = await calendar.events.list({
-          calendarId,
-          timeMin: timeMin.toISOString(),
-          timeMax: timeMax.toISOString(),
-          singleEvents: true,
-          // Ask for cancelled instances too so deletions made in Google can be
-          // mirrored instead of leaving a phantom event blocking availability.
-          showDeleted: true,
-          maxResults: 2500, // Google Calendar API limit
-          pageToken
-        });
+      for (const calendarId of conflictCalendarIds) {
+        try {
+          // Page through the whole window. events.list caps a page at 2500 items,
+          // so a busy calendar silently lost everything past the first page when
+          // only one request was made.
+          let pageToken: string | undefined = undefined;
+          do {
+            const response: any = await this.call(target, calendar => calendar.events.list({
+              calendarId,
+              timeMin: timeMin.toISOString(),
+              timeMax: timeMax.toISOString(),
+              singleEvents: true,
+              // Ask for cancelled instances too so deletions made in Google can
+              // be mirrored instead of leaving a phantom event blocking availability.
+              showDeleted: true,
+              maxResults: 2500, // Google Calendar API limit
+              pageToken
+            }));
 
-        googleEvents.push(...(response.data.items || []));
-        pageToken = response.data.nextPageToken || undefined;
-      } while (pageToken);
+            googleEvents.push(...(response.data.items || []));
+            pageToken = response.data.nextPageToken || undefined;
+          } while (pageToken);
+          calendarsFetched++;
+        } catch (error) {
+          // A calendar the user has since left or deleted must not stop the
+          // others from syncing; its events fall out in the prune pass below.
+          if (this.isNotFound(error) && conflictCalendarIds.length > 1) {
+            console.warn(`[GoogleCalendarService] Calendar ${calendarId} is no longer available; skipping it`);
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      if (calendarsFetched === 0) {
+        throw new Error('None of the selected calendars could be read');
+      }
 
       console.log(`[GoogleCalendarService] Found ${googleEvents.length} events in Google Calendar`);
-      
+
       // Get existing events from our database
       const existingEvents = await storage.getEvents(this.userId, timeMin, timeMax);
-      console.log(`[GoogleCalendarService] Found ${existingEvents.length} events in local database`);
-      
+
       // Create a map of external IDs to existing events for quick lookup
       const existingEventMap = new Map<string, Event>();
       for (const event of existingEvents) {
@@ -825,14 +750,15 @@ export class GoogleCalendarService {
           existingEventMap.set(event.externalId, event);
         }
       }
-      
+
       // Events to create in our database (exist in Google but not in our DB)
       const eventsToCreate: InsertEvent[] = [];
       // External ids still present (and not cancelled) in Google, used below to
       // prune local copies of events that were deleted upstream.
       const seenExternalIds = new Set<string>();
       let updatedCount = 0;
-      
+      let cancelledCount = 0;
+
       // Process each Google Calendar event
       for (const googleEvent of googleEvents) {
         // Skip events without an ID or start/end times
@@ -847,6 +773,10 @@ export class GoogleCalendarService {
           continue;
         }
 
+        // The same meeting shows up once per selected calendar it sits on.
+        if (seenExternalIds.has(googleEvent.id)) {
+          continue;
+        }
         seenExternalIds.add(googleEvent.id);
 
         const mapped = {
@@ -865,12 +795,12 @@ export class GoogleCalendarService {
           // Convert the Google Calendar event to our format
           const newEvent: InsertEvent = {
             userId: this.userId,
-            calendarIntegrationId: integration.id,
+            calendarIntegrationId: target.id,
             calendarType: 'google',
             externalId: googleEvent.id,
             ...mapped
           };
-          
+
           eventsToCreate.push(newEvent);
         } else if (
           // Mirror edits made in Google. Without this an event moved or renamed
@@ -889,16 +819,15 @@ export class GoogleCalendarService {
           }
         }
       }
-      
+
       // Create events in our database
-      if (eventsToCreate.length > 0) {
-        console.log(`[GoogleCalendarService] Creating ${eventsToCreate.length} new events in local database`);
-        for (const event of eventsToCreate) {
-          try {
-            await storage.createEvent(event);
-          } catch (error: any) {
-            console.error('[GoogleCalendarService] Error creating event:', error);
-          }
+      let createdCount = 0;
+      for (const event of eventsToCreate) {
+        try {
+          await storage.createEvent(event);
+          createdCount++;
+        } catch (error: any) {
+          console.error('[GoogleCalendarService] Error creating event:', error);
         }
       }
 
@@ -909,7 +838,7 @@ export class GoogleCalendarService {
       for (const event of existingEvents) {
         if (
           event.calendarType === 'google' &&
-          event.calendarIntegrationId === integration.id &&
+          event.calendarIntegrationId === target.id &&
           event.externalId &&
           !seenExternalIds.has(event.externalId)
         ) {
@@ -923,23 +852,59 @@ export class GoogleCalendarService {
       }
 
       console.log(
-        `[GoogleCalendarService] Sync summary - created: ${eventsToCreate.length}, ` +
-        `updated: ${updatedCount}, removed: ${deletedCount}, cancelled upstream: ${cancelledCount}`
+        `[GoogleCalendarService] Sync summary for integration ${target.id} - fetched: ${seenExternalIds.size}, ` +
+        `created: ${createdCount}, updated: ${updatedCount}, removed: ${deletedCount}, ` +
+        `cancelled upstream: ${cancelledCount}`
       );
-      
-      // Update the last synced timestamp
-      await storage.updateCalendarIntegration(integration.id, {
-        lastSynced: new Date()
-      });
-      
-      console.log('[GoogleCalendarService] Sync completed successfully');
+
+      // Only now - after the provider actually answered - does last_synced move.
+      await recordSyncSuccess(target.id);
+
+      return {
+        fetched: seenExternalIds.size,
+        created: createdCount,
+        updated: updatedCount,
+        removed: deletedCount,
+      };
     } catch (error: any) {
-      console.error('[GoogleCalendarService] Error syncing events with Google Calendar:', error);
-      if (error.response) {
-        console.error('[GoogleCalendarService] Error response:', error.response.data);
-      }
-      throw new Error('Failed to sync events with Google Calendar');
+      console.error(
+        `[GoogleCalendarService] Sync failed for integration ${target.id}:`,
+        describeProviderError(error)
+      );
+      await recordSyncFailure(target.id, error);
+      if (error instanceof ReconnectRequiredError) throw error;
+      throw new Error(`Failed to sync events with Google Calendar: ${describeProviderError(error)}`);
     }
+  }
+
+  /** Lists the calendars in the connected Google account, for the Manage picker. */
+  async listCalendars(integrationId: number): Promise<ProviderCalendar[]> {
+    const integration = await storage.getCalendarIntegration(integrationId);
+    if (!integration || integration.userId !== this.userId || integration.type !== 'google') {
+      throw new Error('Invalid calendar integration ID');
+    }
+    if (!integration.isConnected) {
+      throw new Error('Calendar is not connected');
+    }
+
+    const items: calendar_v3.Schema$CalendarListEntry[] = [];
+    let pageToken: string | undefined = undefined;
+    do {
+      const response: any = await this.call(integration, calendar =>
+        calendar.calendarList.list({ maxResults: 250, pageToken })
+      );
+      items.push(...(response.data.items || []));
+      pageToken = response.data.nextPageToken || undefined;
+    } while (pageToken);
+
+    return items
+      .filter(item => !!item.id && !item.deleted)
+      .map(item => ({
+        id: item.id as string,
+        name: item.summaryOverride || item.summary || (item.id as string),
+        primary: !!item.primary,
+        canWrite: item.accessRole === 'owner' || item.accessRole === 'writer',
+      }));
   }
 
   /**
@@ -960,6 +925,9 @@ export class GoogleCalendarService {
       accessToken: null,
       refreshToken: null,
       expiresAt: null,
+      // A deliberate disconnect, not a failure: the UI offers "Connect", not "Reconnect".
+      status: IntegrationStatus.DISCONNECTED,
+      error: null,
     });
   }
 

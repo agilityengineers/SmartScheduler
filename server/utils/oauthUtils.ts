@@ -249,10 +249,11 @@ export function createGoogleOAuth2Client(originDomain?: string) {
 
 /**
  * Generates a URL for Google OAuth authentication
- * @param customName Optional custom name for the calendar
+ * @param state Opaque, signed, single-use value from createOAuthState(). The
+ *   calendar name and origin domain live server-side under it, not in the URL.
  * @param originDomain Optional domain for multi-domain OAuth support
  */
-export function generateGoogleAuthUrl(customName?: string, originDomain?: string) {
+export function generateGoogleAuthUrl(state: string, originDomain?: string) {
   const creds = getGoogleCredentials(originDomain);
   assertOAuthConfigured(
     'Google Calendar', creds.clientId, creds.clientSecret,
@@ -260,12 +261,6 @@ export function generateGoogleAuthUrl(customName?: string, originDomain?: string
   );
 
   const oauth2Client = createGoogleOAuth2Client(originDomain);
-
-  // Include origin domain in state for recovery in callback
-  const stateData: Record<string, string> = {};
-  if (customName) stateData.name = customName;
-  if (originDomain) stateData.origin = originDomain;
-  const state = Object.keys(stateData).length > 0 ? JSON.stringify(stateData) : '';
 
   const redirectUri = getGoogleRedirectUri(originDomain);
   const { clientId, clientSecret } = getGoogleCredentials(originDomain);
@@ -282,7 +277,6 @@ export function generateGoogleAuthUrl(customName?: string, originDomain?: string
     state
   });
   
-  logOAuth('Google', 'Generated Auth URL', authUrl);
   return authUrl;
 }
 
@@ -345,16 +339,10 @@ export async function refreshGoogleAccessToken(refreshToken: string, originDomai
 
 /**
  * Generates a URL for Microsoft Outlook OAuth authentication
- * @param customName Optional custom name for the calendar
+ * @param state Opaque, signed, single-use value from createOAuthState()
  * @param originDomain Optional domain for multi-domain OAuth support
  */
-export function generateOutlookAuthUrl(customName?: string, originDomain?: string) {
-  // Include origin domain in state for recovery in callback
-  const stateData: Record<string, string> = {};
-  if (customName) stateData.name = customName;
-  if (originDomain) stateData.origin = originDomain;
-  const state = Object.keys(stateData).length > 0 ? encodeURIComponent(JSON.stringify(stateData)) : '';
-
+export function generateOutlookAuthUrl(state: string, originDomain?: string) {
   const redirectUri = getOutlookRedirectUri(originDomain);
   const { clientId: outlookClientId, clientSecret: outlookClientSecret } = getOutlookCredentials(originDomain);
 
@@ -580,7 +568,7 @@ function getZoomRedirectUri(originDomain?: string): string {
 // the authorize request, so no scope parameter is sent. The app must be granted
 // meeting:write (create/update/delete meetings) and user:read (resolve /users/me)
 // in the Zoom Marketplace, or the callback succeeds and every API call 4xxs.
-export function generateZoomAuthUrl(customName?: string, originDomain?: string): string {
+export function generateZoomAuthUrl(state: string, originDomain?: string): string {
   const { clientId: zoomClientId, domain } = getZoomCredentials(originDomain);
 
   logOAuth('Zoom', 'Client ID available', !!zoomClientId);
@@ -596,11 +584,6 @@ export function generateZoomAuthUrl(customName?: string, originDomain?: string):
   const redirectUri = getZoomRedirectUri(originDomain);
   logOAuth('Zoom', 'Redirect URI', redirectUri);
 
-  const stateData: Record<string, string> = {};
-  if (customName) stateData.name = customName;
-  if (originDomain) stateData.origin = originDomain;
-  const state = Object.keys(stateData).length > 0 ? encodeURIComponent(JSON.stringify(stateData)) : '';
-
   const authUrl = new URL('https://zoom.us/oauth/authorize');
   authUrl.searchParams.append('client_id', zoomClientId);
   authUrl.searchParams.append('response_type', 'code');
@@ -610,7 +593,6 @@ export function generateZoomAuthUrl(customName?: string, originDomain?: string):
     authUrl.searchParams.append('state', state);
   }
 
-  logOAuth('Zoom', 'Generated Auth URL', authUrl.toString());
   return authUrl.toString();
 }
 

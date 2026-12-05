@@ -34,6 +34,10 @@ import { ICalendarService } from "./calendarServices/iCalendarService";
 import { ZapierService } from "./calendarServices/zapierService";
 import { ICloudService } from "./calendarServices/iCloudService";
 import { ZoomService } from "./calendarServices/zoomService";
+import { calendarSyncService } from "./utils/calendarSyncService";
+import { createOAuthState, consumeOAuthState } from "./utils/oauthState";
+import { ensurePrimaryIsConnected } from "./utils/integrationTokens";
+import calendarIntegrationsRoutes from "./routes/calendarIntegrations";
 import {
   createBookingCalendarEvent,
   createBookingMeetingUrl,
@@ -3261,12 +3265,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get('/api/integrations', async (req, res) => {
     try {
       const integrations = await storage.getCalendarIntegrations(req.userId);
-      const sanitized = integrations.map(integration => ({
-        ...integration,
-        accessToken: undefined,
-        refreshToken: undefined,
-        isConnected: integration.isConnected && !!integration.accessToken,
-      }));
+      const sanitized = integrations.map(integration => {
+        // OAuth connections are only as good as their token. iCal feeds and
+        // Zapier hold no access token at all, so requiring one made them show
+        // as "Not connected" no matter what.
+        const tokenBacked = ['google', 'outlook', 'zoom'].includes(integration.type);
+        const isConnected = !!integration.isConnected && (!tokenBacked || !!integration.accessToken);
+        return {
+          ...integration,
+          accessToken: undefined,
+          refreshToken: undefined,
+          isConnected,
+          // The provider stopped honouring this connection (expired or revoked
+          // token). The UI shows "Reconnect" for these instead of "Connected".
+          needsReconnect: !isConnected && integration.status === 'reconnect_required',
+          accountEmail: (integration.metadata as any)?.accountEmail
+            || (integration.metadata as any)?.zoomEmail
+            || null,
+        };
+      });
       res.json(sanitized);
     } catch (error) {
       res.status(500).json({ message: 'Error fetching integrations', error: (error as Error).message });
@@ -3297,8 +3314,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Get the origin domain from session or request for multi-domain OAuth support
       const originDomain = req.session?.entryDomain || req.get('host')?.split(':')[0];
 
+      // Random, signed, single-use state tied to this session and this user.
+      const state = await createOAuthState(req, 'google', {
+        name: typeof name === 'string' && name.trim() ? name.trim() : undefined,
+        origin: originDomain,
+      });
+
       const service = new GoogleCalendarService(req.userId);
-      const authUrl = await service.getAuthUrl(originDomain);
+      const authUrl = await service.getAuthUrl(state, originDomain);
       res.json({ authUrl, name: calendarName });
     } catch (error) {
       res.status(500).json({ message: 'Error generating auth URL', error: (error as Error).message });
@@ -3307,65 +3330,34 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get('/api/integrations/google/callback', async (req, res) => {
     try {
-      console.log('Google auth callback received with params:', req.query);
       const { code, state, error } = req.query;
+
+      // Verify (and spend) the state before anything else: a callback that was
+      // not started by this session and this user is rejected outright.
+      const { name: calendarName, origin: originDomain } = await consumeOAuthState(req, 'google', state);
 
       // Check if there was an error in the OAuth process
       if (error) {
-        console.error('OAuth error received:', error);
+        console.error('Google OAuth error received:', error);
         return res.redirect(`/integrations?error=google_auth_failed&reason=${encodeURIComponent(error as string)}`);
       }
 
       if (!code || typeof code !== 'string') {
         console.error('No code parameter received in Google OAuth callback');
-        return res.status(400).json({ message: 'Invalid auth code' });
+        return res.redirect('/integrations?error=google_auth_failed&reason=no_code');
       }
 
-      // Parse the state parameter which may contain custom calendar name and origin domain
-      let calendarName = 'My Google Calendar';
-      let originDomain: string | undefined;
-      try {
-        if (state && typeof state === 'string') {
-          const stateData = JSON.parse(decodeURIComponent(state));
-          if (stateData.name) {
-            calendarName = stateData.name;
-          }
-          if (stateData.origin) {
-            originDomain = stateData.origin;
-          }
-        }
-      } catch (e) {
-        console.warn('Could not parse state parameter:', e);
-      }
-
-      // Fall back to request host if origin not in state
-      if (!originDomain) {
-        originDomain = req.get('host')?.split(':')[0];
-      }
-
-      console.log('Attempting to exchange auth code for tokens...');
-      console.log('Using origin domain:', originDomain);
       const service = new GoogleCalendarService(req.userId);
       const integration = await service.handleAuthCallback(code, 'primary', calendarName, originDomain);
-      console.log('Successfully obtained tokens and created integration');
-      
-      // Set as primary if it's the first Google Calendar for this user
-      const googleCalendars = (await storage.getCalendarIntegrations(req.userId))
-        .filter(cal => cal.type === 'google');
-      
-      if (googleCalendars.length === 1) {
-        await storage.updateCalendarIntegration(integration.id, { isPrimary: true });
-        
-        // Update user settings to use this as the default calendar
-        const settings = await storage.getSettings(req.userId);
-        if (settings) {
-          await storage.updateSettings(req.userId, { 
-            defaultCalendar: 'google',
-            defaultCalendarIntegrationId: integration.id
-          });
-        }
-      }
-      
+      console.log(`Google Calendar connected for user ${req.userId} (integration ${integration.id})`);
+
+      // Make this the primary Google calendar unless a working one already is.
+      await ensurePrimaryIsConnected(req.userId, 'google');
+
+      // Pull events right away so the calendar is useful (and visibly synced)
+      // by the time the Integrations page has loaded.
+      calendarSyncService.syncIntegration(req.userId, integration.id, 'google').catch(() => {});
+
       res.redirect('/integrations?success=google_connected');
     } catch (error) {
       console.error('Error handling Google auth callback:', error);
@@ -3417,6 +3409,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
         }
         
+        // Whatever the shuffle above chose, leave the primary flag on a working calendar.
+        await ensurePrimaryIsConnected(req.userId, 'google');
+
         res.json({ message: 'Successfully disconnected from Google Calendar', eventsDeleted: deletedCount });
       } else {
         res.status(500).json({ message: 'Failed to disconnect from Google Calendar' });
@@ -3477,8 +3472,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Get the origin domain from session or request for multi-domain OAuth support
       const originDomain = req.session?.entryDomain || req.get('host')?.split(':')[0];
 
+      // Random, signed, single-use state tied to this session and this user.
+      const state = await createOAuthState(req, 'outlook', {
+        name: typeof name === 'string' && name.trim() ? name.trim() : undefined,
+        origin: originDomain,
+      });
+
       const service = new OutlookCalendarService(req.userId);
-      const authUrl = await service.getAuthUrl(originDomain);
+      const authUrl = await service.getAuthUrl(state, originDomain);
       res.json({ authUrl, name: calendarName });
     } catch (error) {
       res.status(500).json({ message: 'Error generating auth URL', error: (error as Error).message });
@@ -3487,70 +3488,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get('/api/integrations/outlook/callback', async (req, res) => {
     try {
-      console.log('Outlook auth callback received with params:', req.query);
-      const { code, state, error } = req.query;
+      const { code, state, error, error_description: errorDescription } = req.query;
+
+      // Verify (and spend) the state before anything else: a callback that was
+      // not started by this session and this user is rejected outright.
+      const { name: calendarName, origin: originDomain } = await consumeOAuthState(req, 'outlook', state);
 
       // Check if there was an error in the OAuth process
       if (error) {
-        console.error('OAuth error received:', error);
-        return res.redirect(`/integrations?error=outlook_auth_failed&reason=${encodeURIComponent(error as string)}`);
+        console.error('Outlook OAuth error received:', error, errorDescription);
+        const reason = typeof errorDescription === 'string' ? errorDescription.split('\n')[0] : (error as string);
+        return res.redirect(`/integrations?error=outlook_auth_failed&reason=${encodeURIComponent(reason)}`);
       }
 
       if (!code || typeof code !== 'string') {
         console.error('No code parameter received in Outlook OAuth callback');
-        return res.status(400).json({ message: 'Invalid auth code' });
+        return res.redirect('/integrations?error=outlook_auth_failed&reason=no_code');
       }
 
-      // Parse the state parameter which may contain custom calendar name and origin domain
-      let calendarName = 'My Outlook Calendar';
-      let originDomain: string | undefined;
-      try {
-        if (state && typeof state === 'string') {
-          const stateData = JSON.parse(decodeURIComponent(state));
-          if (stateData.name) {
-            calendarName = stateData.name;
-          }
-          if (stateData.origin) {
-            originDomain = stateData.origin;
-          }
-        }
-      } catch (e) {
-        console.warn('Could not parse state parameter:', e);
-      }
-
-      // Fall back to request host if origin not in state
-      if (!originDomain) {
-        originDomain = req.get('host')?.split(':')[0];
-      }
-
-      console.log('Attempting to exchange auth code for tokens...');
-      console.log('Using origin domain:', originDomain);
       const service = new OutlookCalendarService(req.userId);
       const integration = await service.handleAuthCallback(code, 'primary', calendarName, originDomain);
-      console.log('Successfully obtained tokens and created integration');
-      
-      // Set as primary if it's the first Outlook Calendar for this user
-      const outlookCalendars = (await storage.getCalendarIntegrations(req.userId))
-        .filter(cal => cal.type === 'outlook');
-      
-      if (outlookCalendars.length === 1) {
-        await storage.updateCalendarIntegration(integration.id, { isPrimary: true });
-        
-        // Update user settings if no Google calendar is set as default
-        const googleCalendars = (await storage.getCalendarIntegrations(req.userId))
-          .filter(cal => cal.type === 'google' && cal.isPrimary);
-        
-        if (googleCalendars.length === 0) {
-          const settings = await storage.getSettings(req.userId);
-          if (settings) {
-            await storage.updateSettings(req.userId, { 
-              defaultCalendar: 'outlook',
-              defaultCalendarIntegrationId: integration.id
-            });
-          }
-        }
-      }
-      
+      console.log(`Outlook Calendar connected for user ${req.userId} (integration ${integration.id})`);
+
+      // Make this the primary Outlook calendar unless a working one already is.
+      await ensurePrimaryIsConnected(req.userId, 'outlook');
+
+      // Pull events right away so the calendar is useful (and visibly synced)
+      // by the time the Integrations page has loaded.
+      calendarSyncService.syncIntegration(req.userId, integration.id, 'outlook').catch(() => {});
+
       res.redirect('/integrations?success=outlook_connected');
     } catch (error) {
       console.error('Error handling Outlook auth callback:', error);
@@ -3618,6 +3584,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
         }
         
+        // Whatever the shuffle above chose, leave the primary flag on a working calendar.
+        await ensurePrimaryIsConnected(req.userId, 'outlook');
+
         res.json({ message: 'Successfully disconnected from Outlook Calendar' });
       } else {
         res.status(500).json({ message: 'Failed to disconnect from Outlook Calendar' });
@@ -4168,8 +4137,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get('/api/integrations/zoom/auth', async (req, res) => {
     try {
       const { generateZoomAuthUrl } = await import('./utils/oauthUtils');
-      const { name } = req.query;
-      const calendarName = typeof name === 'string' ? name : 'Zoom Integration';
 
       const origin = req.get('origin') || req.get('referer') || '';
       let originDomain = '';
@@ -4182,8 +4149,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
         originDomain = req.get('host')?.split(':')[0] || '';
       }
 
-      const authUrl = generateZoomAuthUrl(calendarName, originDomain);
-      res.json({ authUrl, name: calendarName });
+      // Random, signed, single-use state tied to this session and this user.
+      const state = await createOAuthState(req, 'zoom', { origin: originDomain });
+
+      const authUrl = generateZoomAuthUrl(state, originDomain);
+      res.json({ authUrl, name: 'Zoom Integration' });
     } catch (error) {
       res.status(500).json({ message: 'Error generating Zoom auth URL', error: (error as Error).message });
     }
@@ -4194,21 +4164,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { code, state, error } = req.query;
 
-      let originDomain = '';
-      let integrationName = 'Zoom Integration';
-      try {
-        if (state && typeof state === 'string') {
-          const stateData = JSON.parse(decodeURIComponent(state));
-          if (stateData.name) {
-            integrationName = stateData.name;
-          }
-          if (stateData.origin) {
-            originDomain = stateData.origin;
-          }
-        }
-      } catch (e) {
-        // ignore state parse errors
-      }
+      // Verify (and spend) the state before anything else: a callback that was
+      // not started by this session and this user is rejected outright.
+      const { origin: originDomain } = await consumeOAuthState(req, 'zoom', state);
 
       if (error) {
         console.error('Zoom OAuth error:', error);
@@ -4220,14 +4178,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       const zoom = new ZoomService(req.userId);
-      const integration = await zoom.handleAuthCallback(code, integrationName, originDomain);
+      await zoom.handleAuthCallback(code, 'Zoom Integration', originDomain);
 
-      const zoomIntegrations = (await storage.getCalendarIntegrations(req.userId))
-        .filter(cal => cal.type === 'zoom');
-
-      if (zoomIntegrations.length === 1) {
-        await storage.updateCalendarIntegration(integration.id, { isPrimary: true });
-      }
+      await ensurePrimaryIsConnected(req.userId, 'zoom');
 
       res.redirect('/integrations?success=zoom_connected');
     } catch (error) {
@@ -6388,119 +6341,49 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post('/api/sync', async (req, res) => {
     try {
       const { calendarType, integrationId } = z.object({
-        calendarType: z.enum(['google', 'outlook', 'ical']),
+        calendarType: z.enum(['google', 'outlook', 'ical', 'icloud']),
         integrationId: z.number().optional()
       }).parse(req.body);
-      
-      // If specific integration ID is provided, sync only that one
-      if (integrationId) {
-        const integration = await storage.getCalendarIntegration(integrationId);
-        if (!integration || integration.userId !== req.userId || integration.type !== calendarType) {
-          return res.status(403).json({ message: 'Not authorized to access this calendar integration' });
-        }
-        
-        let success = false;
-        
-        if (calendarType === 'google') {
-          const service = new GoogleCalendarService(req.userId);
-          if (await service.isAuthenticated()) {
-            await service.syncEvents();
-            success = true;
-          }
-        } else if (calendarType === 'outlook') {
-          const service = new OutlookCalendarService(req.userId);
-          if (await service.isAuthenticated()) {
-            await service.syncEvents();
-            success = true;
-          }
-        } else if (calendarType === 'ical') {
-          const service = new ICalendarService(req.userId);
-          if (await service.isAuthenticated()) {
-            await service.syncEvents();
-            success = true;
-          }
-        }
-        
-        if (success) {
-          // Update the last synced timestamp
-          await storage.updateCalendarIntegration(integrationId, {
-            lastSynced: new Date()
-          });
-          res.json({ message: `Successfully synced calendar` });
-        } else {
-          res.status(400).json({ message: `Not authenticated with this calendar integration` });
-        }
+
+      const mine = (await storage.getCalendarIntegrations(req.userId))
+        .filter(integration => integration.type === calendarType);
+
+      // One specific calendar, or every connected calendar of the type. Each is
+      // synced by its own id - the old code synced the user's default calendar
+      // once per row and reported every row as synced.
+      const targets = integrationId
+        ? mine.filter(integration => integration.id === integrationId)
+        : mine.filter(integration => integration.isConnected);
+
+      if (integrationId && targets.length === 0) {
+        return res.status(403).json({ message: 'Not authorized to access this calendar integration' });
       }
-      // Sync all calendars of the given type
-      else {
-        const integrations = (await storage.getCalendarIntegrations(req.userId))
-          .filter(integration => integration.type === calendarType);
-        
-        if (integrations.length === 0) {
-          return res.status(404).json({ message: `No ${calendarType} calendars found` });
-        }
-        
-        let syncedCount = 0;
-        const failed: number[] = [];
-        
-        // Try to sync each integration
-        for (const integration of integrations) {
-          try {
-            let success = false;
-            
-            if (calendarType === 'google') {
-              const service = new GoogleCalendarService(req.userId);
-              if (await service.isAuthenticated()) {
-                await service.syncEvents();
-                success = true;
-              }
-            } else if (calendarType === 'outlook') {
-              const service = new OutlookCalendarService(req.userId);
-              if (await service.isAuthenticated()) {
-                await service.syncEvents();
-                success = true;
-              }
-            } else if (calendarType === 'ical') {
-              const service = new ICalendarService(req.userId);
-              if (await service.isAuthenticated()) {
-                await service.syncEvents();
-                success = true;
-              }
-            }
-            
-            if (success) {
-              // Update the last synced timestamp
-              await storage.updateCalendarIntegration(integration.id, {
-                lastSynced: new Date()
-              });
-              syncedCount++;
-            } else {
-              failed.push(integration.id);
-            }
-          } catch (err) {
-            console.error(`Error syncing calendar ${integration.id}:`, err);
-            failed.push(integration.id);
-          }
-        }
-        
-        if (syncedCount > 0) {
-          res.json({ 
-            message: `Successfully synced ${syncedCount} calendar(s)`,
-            syncedCount,
-            totalCount: integrations.length,
-            failedIds: failed
-          });
-        } else {
-          res.status(400).json({ 
-            message: `Failed to sync any calendars`,
-            syncedCount: 0,
-            totalCount: integrations.length,
-            failedIds: failed
-          });
-        }
+      if (targets.length === 0) {
+        return res.status(404).json({ message: `No connected ${calendarType} calendars found` });
       }
+
+      const outcomes = await Promise.all(targets.map(async integration => ({
+        integrationId: integration.id,
+        ...(await calendarSyncService.syncIntegrationDetailed(req.userId, integration.id, integration.type)),
+      })));
+
+      const failed = outcomes.filter(outcome => !outcome.ok);
+      if (failed.length === outcomes.length) {
+        return res.status(failed.some(f => f.reconnectRequired) ? 409 : 502).json({
+          message: failed[0].error || 'Calendar sync failed',
+          reconnectRequired: failed.some(f => f.reconnectRequired),
+          results: outcomes,
+        });
+      }
+
+      res.json({
+        message: failed.length === 0
+          ? `Successfully synced ${outcomes.length} calendar(s)`
+          : `Synced ${outcomes.length - failed.length} of ${outcomes.length} calendars`,
+        results: outcomes,
+      });
     } catch (error) {
-      res.status(500).json({ message: 'Error syncing calendar', error: (error as Error).message });
+      res.status(500).json({ message: 'Error syncing calendars', error: (error as Error).message });
     }
   });
 
@@ -8415,6 +8298,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use('/api/invitations', invitationsRoutes.public);  // Public: validate + accept invite (no auth)
   app.use('/api/admin/invitations', authMiddleware, adminOnly, invitationsRoutes.admin);  // Admin: invite management
   app.use('/api/admin/booking-links', authMiddleware, adminOnly, adminBookingLinksRoutes);  // Admin: find and release slugs across accounts
+  // Manage dialog: calendars inside a connected account, sync, connection test
+  app.use('/api/integrations', authMiddleware, calendarIntegrationsRoutes);
 
   // ====== Email Template Management Routes ======
 

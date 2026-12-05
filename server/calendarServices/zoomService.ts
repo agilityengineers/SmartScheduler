@@ -1,7 +1,16 @@
 import { CalendarIntegration, Event, InsertEvent } from '@shared/schema';
 import { storage } from '../storage';
 import axios from 'axios';
-import { refreshZoomAccessToken, revokeZoomToken } from '../utils/oauthUtils';
+import { revokeZoomToken } from '../utils/oauthUtils';
+import {
+  IntegrationStatus,
+  ReconnectRequiredError,
+  ensureFreshAccessToken,
+  withIntegrationAuth,
+  recordSyncSuccess,
+  recordSyncFailure,
+  describeProviderError,
+} from '../utils/integrationTokens';
 
 export class ZoomService {
   private userId: number;
@@ -13,47 +22,81 @@ export class ZoomService {
   
   async initialize(integrationId?: number): Promise<boolean> {
     if (integrationId) {
-      this.integration = await storage.getCalendarIntegration(integrationId);
+      const integration = await storage.getCalendarIntegration(integrationId);
+      this.integration =
+        integration && integration.userId === this.userId && integration.type === 'zoom'
+          ? integration
+          : undefined;
     } else {
-      this.integration = await storage.getCalendarIntegrationByType(this.userId, 'zoom');
+      // Prefer a connection that works: the primary, then any connected one.
+      const rows = (await storage.getCalendarIntegrations(this.userId)).filter(i => i.type === 'zoom');
+      this.integration =
+        rows.find(i => i.isPrimary && i.isConnected) ||
+        rows.find(i => i.isConnected) ||
+        rows[0];
     }
-    
+
     return this.isAuthenticated();
   }
-  
+
+  /**
+   * True when Zoom is connected and holds a usable access token, refreshing it
+   * first if it has expired. A dead grant (Zoom refresh tokens lapse after 90
+   * days without use) is recorded on the row as reconnect_required with the
+   * reason, rather than the row just quietly flipping to disconnected.
+   */
   async isAuthenticated(integrationId?: number): Promise<boolean> {
     if (integrationId && integrationId !== this.integration?.id) {
-      await this.initialize(integrationId);
+      return this.initialize(integrationId);
     }
-    
-    if (!this.integration?.isConnected || !this.integration?.accessToken) {
+
+    if (!this.integration?.isConnected) {
       return false;
     }
 
-    if (this.integration!.expiresAt && new Date(this.integration!.expiresAt) < new Date()) {
-      try {
-        if (this.integration!.refreshToken) {
-          const tokens = await refreshZoomAccessToken(this.integration!.refreshToken);
-          await storage.updateCalendarIntegration(this.integration!.id, {
-            accessToken: tokens.access_token,
-            refreshToken: tokens.refresh_token,
-            expiresAt: new Date(tokens.expiry_date)
-          });
-          this.integration = await storage.getCalendarIntegration(this.integration.id);
-        } else {
-          await storage.updateCalendarIntegration(this.integration.id, { isConnected: false });
-          return false;
-        }
-      } catch (error) {
-        console.error('Failed to refresh Zoom token:', error);
-        await storage.updateCalendarIntegration(this.integration!.id, { isConnected: false });
-        return false;
-      }
+    try {
+      this.integration = await ensureFreshAccessToken(this.integration);
+      return !!this.integration.accessToken;
+    } catch (error) {
+      console.error(
+        `[ZoomService] Integration ${this.integration.id} is not usable:`,
+        error instanceof Error ? error.message : error
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Proves the connection end to end: refreshes the token if needed and reads
+   * the Zoom profile. Used by "Test connection" and by the keep-alive that stops
+   * an idle connection's refresh token from lapsing.
+   */
+  async verifyConnection(integrationId?: number): Promise<{ email: string | null }> {
+    if (integrationId) {
+      await this.initialize(integrationId);
+    } else if (!this.integration) {
+      await this.initialize();
+    }
+    const integration = this.integration;
+    if (!integration || !integration.isConnected) {
+      throw new Error('Zoom is not connected');
     }
 
-    return true;
+    try {
+      const me = await withIntegrationAuth(integration, fresh =>
+        axios.get('https://api.zoom.us/v2/users/me', {
+          headers: { 'Authorization': `Bearer ${fresh.accessToken}`, 'Content-Type': 'application/json' }
+        })
+      );
+      await recordSyncSuccess(integration.id);
+      return { email: me.data?.email || null };
+    } catch (error) {
+      await recordSyncFailure(integration.id, error);
+      if (error instanceof ReconnectRequiredError) throw error;
+      throw new Error(`Zoom did not accept the connection: ${describeProviderError(error)}`);
+    }
   }
-  
+
   private getAccessToken(): string {
     if (!this.integration?.accessToken) {
       throw new Error('Zoom integration not found or not authenticated');
@@ -131,6 +174,8 @@ export class ZoomService {
       metadata,
       lastSynced: new Date(),
       isConnected: true,
+      status: IntegrationStatus.ACTIVE,
+      error: null,
       webhookUrl: null,
       apiKey: null
     };
@@ -148,7 +193,11 @@ export class ZoomService {
       console.log(`[ZoomService] Reconnecting existing Zoom integration ${match.id}`);
       integration = await storage.updateCalendarIntegration(match.id, fields as any);
     } else {
-      integration = await storage.createCalendarIntegration({ ...fields, isPrimary: false } as any);
+      const created = await storage.createCalendarIntegration({ ...fields, isPrimary: false } as any);
+      // status is not part of the insert shape; set it explicitly.
+      integration = await storage.updateCalendarIntegration(created.id, {
+        status: fields.status, error: null,
+      }) ?? created;
     }
 
     if (!integration) {
@@ -323,10 +372,13 @@ export class ZoomService {
   }
   
   async disconnect(integrationId?: number): Promise<boolean> {
+    // Load the row directly rather than through initialize(): that would try to
+    // refresh an expired token (and email the user about it) on the way out.
     if (integrationId && integrationId !== this.integration?.id) {
-      await this.initialize(integrationId);
+      const row = await storage.getCalendarIntegration(integrationId);
+      this.integration = row && row.userId === this.userId && row.type === 'zoom' ? row : undefined;
     }
-    
+
     if (!this.integration) {
       return false;
     }

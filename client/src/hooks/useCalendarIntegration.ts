@@ -3,8 +3,37 @@ import { apiRequest } from "@/lib/queryClient";
 import { CalendarIntegration } from "@shared/schema";
 import { useToast } from "@/hooks/use-toast";
 
+/**
+ * A row as GET /api/integrations returns it: the stored integration without its
+ * tokens, plus what the server worked out about the connection.
+ */
+export type IntegrationSummary = Omit<CalendarIntegration, 'accessToken' | 'refreshToken'> & {
+  /** The provider stopped honouring this connection; the user has to sign in again. */
+  needsReconnect?: boolean;
+  /** The account that was signed in, when the provider told us. */
+  accountEmail?: string | null;
+};
+
+export type OAuthProvider = 'google' | 'outlook' | 'zoom';
+export type ManageableIntegrationType = OAuthProvider | 'ical' | 'icloud';
+
+/** One calendar inside a connected Google or Outlook account. */
+export interface ProviderCalendar {
+  id: string;
+  name: string;
+  primary: boolean;
+  canWrite: boolean;
+}
+
+export interface IntegrationCalendars {
+  accountEmail: string | null;
+  calendars: ProviderCalendar[];
+  conflictCalendarIds: string[];
+  writeCalendarId: string | null;
+}
+
 export function useCalendarIntegrations() {
-  return useQuery({
+  return useQuery<IntegrationSummary[]>({
     queryKey: ['/api/integrations'],
     staleTime: 1000 * 60 * 5, // 5 minutes
   });
@@ -53,7 +82,7 @@ export function useCalendarIntegration(id: number) {
 // produce one. Previously a non-OK response was parsed as if it were success, so
 // a misconfigured server (missing GOOGLE_CLIENT_ID, expired session) left
 // `authUrl` undefined and the Connect button silently did nothing.
-async function fetchAuthUrl(provider: 'google' | 'outlook', calendarName?: string) {
+async function fetchAuthUrl(provider: OAuthProvider, calendarName?: string) {
   const url = calendarName
     ? `/api/integrations/${provider}/auth?name=${encodeURIComponent(calendarName)}`
     : `/api/integrations/${provider}/auth`;
@@ -70,12 +99,22 @@ async function fetchAuthUrl(provider: 'google' | 'outlook', calendarName?: strin
   if (!body?.authUrl) {
     throw new Error(
       `The server did not return an authorization URL for ${provider}. ` +
-      `Check that the ${provider === 'google' ? 'GOOGLE' : 'OUTLOOK'}_CLIENT_ID and ` +
-      `${provider === 'google' ? 'GOOGLE' : 'OUTLOOK'}_CLIENT_SECRET environment variables are set.`
+      `Check that the ${provider.toUpperCase()}_CLIENT_ID and ` +
+      `${provider.toUpperCase()}_CLIENT_SECRET environment variables are set.`
     );
   }
 
   return body as { authUrl: string; name?: string };
+}
+
+/**
+ * Sends the browser to the provider's sign-in page. Used for a first connection
+ * and for "Reconnect": signing in with the same account refreshes the existing
+ * integration instead of adding a second one.
+ */
+export async function startOAuthConnect(provider: OAuthProvider, calendarName?: string): Promise<void> {
+  const { authUrl } = await fetchAuthUrl(provider, calendarName);
+  window.location.href = authUrl;
 }
 
 export function useGoogleCalendarAuth(name?: string) {
@@ -164,7 +203,7 @@ export function useConnectiCloudCalendar() {
 }
 
 // Updated to support disconnecting a specific calendar integration
-export function useDisconnectCalendar(calendarType: 'google' | 'outlook' | 'ical' | 'icloud', integrationId?: number) {
+export function useDisconnectCalendar(calendarType: ManageableIntegrationType, integrationId?: number) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -184,7 +223,9 @@ export function useDisconnectCalendar(calendarType: 'google' | 'outlook' | 'ical
     onSuccess: () => {
       toast({
         title: "Success!",
-        description: `Successfully disconnected from ${calendarType} calendar`,
+        description: calendarType === 'zoom'
+          ? 'Successfully disconnected from Zoom'
+          : `Successfully disconnected from ${calendarType} calendar`,
       });
       queryClient.invalidateQueries({ queryKey: ['/api/integrations'] });
       // Also invalidate events as they might be filtered by calendar
@@ -192,7 +233,7 @@ export function useDisconnectCalendar(calendarType: 'google' | 'outlook' | 'ical
     },
     onError: (error) => {
       toast({
-        title: `Error disconnecting from ${calendarType} calendar`,
+        title: calendarType === 'zoom' ? 'Error disconnecting from Zoom' : `Error disconnecting from ${calendarType} calendar`,
         description: error.message,
         variant: "destructive",
       });
@@ -200,45 +241,88 @@ export function useDisconnectCalendar(calendarType: 'google' | 'outlook' | 'ical
   });
 }
 
-// Updated to support syncing a specific calendar integration
-export function useSyncCalendar(calendarType: 'google' | 'outlook' | 'ical' | 'icloud', integrationId?: number) {
+// Syncs one integration (by id) or every calendar of a type. For Zoom, which
+// has no events to import, the same call tests the connection.
+export function useSyncCalendar(calendarType: ManageableIntegrationType, integrationId?: number) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
   return useMutation({
     mutationFn: async (id?: number) => {
       // If an ID is passed to the mutation function, use it; otherwise use the integrationId from the hook params
-      const calendarId = id || integrationId;
-      
-      let url = '/api/sync';
-      const body = { calendarType };
-      
-      if (calendarId) {
-        url = `/api/sync/${calendarId}`;
-      }
-      
-      const res = await apiRequest('POST', url, body);
+      const targetId = id || integrationId;
+
+      const res = targetId
+        ? await apiRequest('POST', `/api/integrations/${targetId}/sync`, {})
+        : await apiRequest('POST', '/api/sync', { calendarType });
+      return res.json();
+    },
+    onSuccess: (data) => {
+      const fetched = data?.result?.fetched;
+      toast({
+        title: calendarType === 'zoom' ? 'Zoom is connected' : 'Calendar synced',
+        description: calendarType === 'zoom'
+          ? 'SmartScheduler can create Zoom meetings for your bookings.'
+          : typeof fetched === 'number'
+            ? `Read ${fetched} event${fetched === 1 ? '' : 's'} from your calendar.`
+            : data?.message || 'Your calendar is up to date.',
+      });
+      queryClient.invalidateQueries({ queryKey: ['/api/events'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/integrations'] });
+    },
+    onError: (error) => {
+      toast({
+        title: calendarType === 'zoom' ? 'Zoom connection test failed' : 'Calendar sync failed',
+        description: error.message,
+        variant: "destructive",
+      });
+      // A failed sync can flip the connection to "Reconnect"; show that.
+      queryClient.invalidateQueries({ queryKey: ['/api/integrations'] });
+    },
+  });
+}
+
+// The calendars inside one connected Google or Outlook account, with which of
+// them block availability and which one receives bookings.
+export function useIntegrationCalendars(integrationId: number, enabled = true) {
+  return useQuery<IntegrationCalendars>({
+    queryKey: [`/api/integrations/${integrationId}/calendars`],
+    enabled,
+    staleTime: 1000 * 60,
+  });
+}
+
+export function useSaveCalendarSelection(integrationId: number) {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (selection: { conflictCalendarIds: string[]; writeCalendarId: string }) => {
+      const res = await apiRequest('PUT', `/api/integrations/${integrationId}/calendars`, selection);
       return res.json();
     },
     onSuccess: () => {
       toast({
-        title: "Success!",
-        description: `Successfully synced ${calendarType} calendar`,
+        title: 'Calendars saved',
+        description: 'Your availability now reflects the calendars you selected.',
       });
+      queryClient.invalidateQueries({ queryKey: [`/api/integrations/${integrationId}/calendars`] });
+      queryClient.invalidateQueries({ queryKey: ['/api/integrations'] });
       queryClient.invalidateQueries({ queryKey: ['/api/events'] });
     },
     onError: (error) => {
       toast({
-        title: `Error syncing ${calendarType} calendar`,
+        title: 'Could not save calendars',
         description: error.message,
         variant: "destructive",
       });
+      queryClient.invalidateQueries({ queryKey: ['/api/integrations'] });
     },
   });
 }
 
 // New hook to set a calendar as primary
-export function useSetPrimaryCalendar(calendarType: 'google' | 'outlook' | 'ical' | 'icloud') {
+export function useSetPrimaryCalendar(calendarType: ManageableIntegrationType) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
