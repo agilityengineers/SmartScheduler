@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { storage } from '../storage';
 import crypto from 'crypto';
+import { organizationScopeFor } from '../utils/organizationScope';
 
 const router = Router();
 
@@ -265,13 +266,22 @@ router.get('/v2/ServiceProviderConfig', (_req: Request, res: Response) => {
 });
 
 // ---- Admin endpoints for managing SCIM config (not SCIM standard) ----
+//
+// Unlike the SCIM endpoints above, these are called from the Admin screen with
+// the session cookie; routes.ts puts the session check in front of
+// /api/scim/config. They mint and revoke the bearer token that lets an
+// identity provider add and remove an organization's users, so each one is
+// limited to an admin of that organization.
 
 /**
  * GET /config/:orgId - Get SCIM config for an org
  */
 router.get('/config/:orgId', async (req: Request, res: Response) => {
   try {
-    const config = await storage.getScimConfig(parseInt(req.params.orgId));
+    const scope = await organizationScopeFor(req, req.params.orgId);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
+
+    const config = await storage.getScimConfig(scope.organizationId);
     if (!config) return res.status(404).json({ message: 'No SCIM config found' });
     // Mask the bearer token
     res.json({ ...config, bearerToken: config.bearerToken.substring(0, 8) + '...' });
@@ -285,7 +295,10 @@ router.get('/config/:orgId', async (req: Request, res: Response) => {
  */
 router.post('/config', async (req: Request, res: Response) => {
   try {
-    const { organizationId } = req.body;
+    const scope = await organizationScopeFor(req, req.body?.organizationId);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
+    const organizationId = scope.organizationId;
+
     const existing = await storage.getScimConfig(organizationId);
     if (existing) return res.status(409).json({ message: 'SCIM config already exists for this org' });
 
@@ -308,7 +321,15 @@ router.post('/config', async (req: Request, res: Response) => {
  */
 router.delete('/config/:id', async (req: Request, res: Response) => {
   try {
-    await storage.deleteScimConfig(parseInt(req.params.id));
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
+
+    const config = await storage.getScimConfig(scope.organizationId);
+    if (!config || config.id !== parseInt(req.params.id)) {
+      return res.status(404).json({ message: 'No SCIM config found' });
+    }
+
+    await storage.deleteScimConfig(config.id);
     res.json({ message: 'SCIM config deleted' });
   } catch (error) {
     res.status(500).json({ message: 'Error deleting SCIM config' });

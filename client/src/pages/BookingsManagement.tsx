@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { apiRequest, queryClient } from '@/lib/queryClient';
 import { useMutation, useQuery } from '@tanstack/react-query';
+import { ErrorState } from '@/components/ui/error-state';
+import { fetchJsonOrThrow } from '@/lib/loadState';
 import AppHeader from '@/components/layout/AppHeader';
 import Sidebar from '@/components/layout/Sidebar';
 import MobileNavigation from '@/components/layout/MobileNavigation';
@@ -54,14 +56,13 @@ export default function BookingsManagement() {
   });
 
   // We need to fetch bookings for each booking link
-  const { data: allBookings = [], isLoading } = useQuery<Booking[]>({
+  // A failed request must surface as an error. This used to return [] for
+  // any non-2xx answer, which showed "No bookings yet" while the API was down.
+  const bookingsQuery = useQuery<Booking[]>({
     queryKey: ['/api/user-bookings'],
-    queryFn: async () => {
-      const res = await fetch('/api/user-bookings', { credentials: 'include' });
-      if (!res.ok) return [];
-      return res.json();
-    },
+    queryFn: () => fetchJsonOrThrow<Booking[]>('/api/user-bookings'),
   });
+  const { data: allBookings = [], isLoading } = bookingsQuery;
 
   const markNoShow = useMutation({
     mutationFn: async (bookingId: number) => {
@@ -152,11 +153,28 @@ export default function BookingsManagement() {
               <div className="flex items-center justify-center h-full">
                 <p className="text-neutral-500">Loading bookings...</p>
               </div>
+            ) : bookingsQuery.isError ? (
+              <ErrorState
+                what="your bookings"
+                error={bookingsQuery.error}
+                onRetry={() => bookingsQuery.refetch()}
+                isRetrying={bookingsQuery.isFetching}
+                className="h-full"
+              />
             ) : filteredBookings.length === 0 ? (
               <div className="flex flex-col items-center justify-center h-full text-center">
                 <CalendarCheck className="h-16 w-16 text-neutral-400 mb-2" />
-                <h2 className="text-lg font-medium text-neutral-600 mb-1">No bookings yet</h2>
-                <p className="text-neutral-500">Bookings will appear here when people schedule through your links.</p>
+                {allBookings.length === 0 ? (
+                  <>
+                    <h2 className="text-lg font-medium text-neutral-600 mb-1">No bookings yet</h2>
+                    <p className="text-neutral-500">Bookings will appear here when people schedule through your links.</p>
+                  </>
+                ) : (
+                  <>
+                    <h2 className="text-lg font-medium text-neutral-600 mb-1">No bookings for this booking link</h2>
+                    <p className="text-neutral-500">Choose another booking link, or "All" to see every booking.</p>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-3">

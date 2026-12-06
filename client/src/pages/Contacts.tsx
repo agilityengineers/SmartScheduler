@@ -8,11 +8,17 @@ import { ContactsList } from '@/components/contacts/ContactsList';
 import { useContacts, useContactStats } from '@/hooks/useContacts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Users, CalendarCheck, TrendingUp, Loader2 } from 'lucide-react';
+import { ErrorState } from '@/components/ui/error-state';
+import { loadState } from '@/lib/loadState';
 
 export default function Contacts() {
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const { data: contacts, isLoading: isLoadingContacts } = useContacts();
-  const { data: stats, isLoading: isLoadingStats } = useContactStats();
+  const contactsQuery = useContacts();
+  const statsQuery = useContactStats();
+  const { data: contacts } = contactsQuery;
+  const { data: stats } = statsQuery;
+  const contactsState = loadState(contactsQuery);
+  const statsState = loadState({ ...statsQuery, isEmpty: () => false });
 
   const handleCreateEvent = () => {
     setShowCreateModal(true);
@@ -38,10 +44,19 @@ export default function Contacts() {
             </div>
 
             {/* Statistics Cards */}
-            {isLoadingStats ? (
+            {statsState === 'loading' ? (
               <div className="flex items-center justify-center py-8">
                 <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
               </div>
+            ) : statsState === 'error' && contactsState !== 'error' ? (
+              // When the list failed too, one error (below) is enough.
+              <ErrorState
+                what="your contact statistics"
+                error={statsQuery.error}
+                onRetry={() => statsQuery.refetch()}
+                isRetrying={statsQuery.isFetching}
+                className="py-6"
+              />
             ) : stats ? (
               <div className="grid gap-4 md:grid-cols-3">
                 <Card>
@@ -86,10 +101,17 @@ export default function Contacts() {
             ) : null}
 
             {/* Contacts List */}
-            {isLoadingContacts ? (
+            {contactsState === 'loading' ? (
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
               </div>
+            ) : contactsState === 'error' ? (
+              <ErrorState
+                what="your contacts"
+                error={contactsQuery.error}
+                onRetry={() => { contactsQuery.refetch(); statsQuery.refetch(); }}
+                isRetrying={contactsQuery.isFetching}
+              />
             ) : contacts ? (
               <ContactsList contacts={contacts} />
             ) : null}

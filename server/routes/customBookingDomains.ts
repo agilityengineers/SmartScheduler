@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { storage } from '../storage';
 import crypto from 'crypto';
 import { logAuditEvent } from './auditLog';
+import { organizationScopeFor } from '../utils/organizationScope';
 
 const router = Router();
 
@@ -10,18 +11,10 @@ const router = Router();
  */
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req as any).userId;
-    const user = await storage.getUser(userId);
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
-    if (!user?.organizationId) {
-      return res.status(400).json({ message: 'No organization found' });
-    }
-
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
-
-    const domains = await storage.getCustomBookingDomains(user.organizationId);
+    const domains = await storage.getCustomBookingDomains(scope.organizationId);
     res.json(domains);
   } catch (error) {
     res.status(500).json({ message: 'Error fetching custom booking domains' });
@@ -33,16 +26,8 @@ router.get('/', async (req: Request, res: Response) => {
  */
 router.post('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req as any).userId;
-    const user = await storage.getUser(userId);
-
-    if (!user?.organizationId) {
-      return res.status(400).json({ message: 'No organization found' });
-    }
-
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
     const { domain, verificationMethod } = req.body;
     if (!domain) {
@@ -69,7 +54,7 @@ router.post('/', async (req: Request, res: Response) => {
     const method = verificationMethod || 'cname';
 
     const domainRecord = await storage.createCustomBookingDomain({
-      organizationId: user.organizationId,
+      organizationId: scope.organizationId,
       domain: normalizedDomain,
       verificationMethod: method,
       verificationToken,
@@ -110,15 +95,13 @@ router.post('/', async (req: Request, res: Response) => {
 router.post('/:id/verify', async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = (req as any).userId;
-    const user = await storage.getUser(userId);
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
-    if (user?.role !== 'admin' && user?.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
-
+    // The domain has to belong to the organization being managed: an admin of
+    // one organization cannot verify or remove another organization's domain.
     const domainRecord = await storage.getCustomBookingDomain(id);
-    if (!domainRecord) {
+    if (!domainRecord || domainRecord.organizationId !== scope.organizationId) {
       return res.status(404).json({ message: 'Domain not found' });
     }
 
@@ -147,15 +130,13 @@ router.post('/:id/verify', async (req: Request, res: Response) => {
 router.delete('/:id', async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
-    const userId = (req as any).userId;
-    const user = await storage.getUser(userId);
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
-    if (user?.role !== 'admin' && user?.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
-
+    // The domain has to belong to the organization being managed: an admin of
+    // one organization cannot verify or remove another organization's domain.
     const domainRecord = await storage.getCustomBookingDomain(id);
-    if (!domainRecord) {
+    if (!domainRecord || domainRecord.organizationId !== scope.organizationId) {
       return res.status(404).json({ message: 'Domain not found' });
     }
 

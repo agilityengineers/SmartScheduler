@@ -6,6 +6,9 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { ErrorState } from '@/components/ui/error-state';
+import { fetchJsonOrThrow } from '@/lib/loadState';
+import { withOrganization } from '@/lib/enterpriseScope';
 import { Trash2, Plus, Globe, CheckCircle, Clock, AlertCircle, Copy } from 'lucide-react';
 
 interface CustomDomain {
@@ -24,22 +27,32 @@ interface CustomDomain {
   };
 }
 
-export default function CustomBookingDomains() {
+interface CustomBookingDomainsProps {
+  /** The organization whose domains are managed. */
+  organizationId: number;
+}
+
+export default function CustomBookingDomains({ organizationId }: CustomBookingDomainsProps) {
   const { toast } = useToast();
   const [showForm, setShowForm] = useState(false);
   const [domain, setDomain] = useState('');
 
-  const { data: domains = [], isLoading } = useQuery<CustomDomain[]>({
-    queryKey: ['/api/custom-booking-domains'],
+  const queryKey = ['/api/custom-booking-domains', organizationId];
+  const url = (path = '') => withOrganization(`/api/custom-booking-domains${path}`, organizationId);
+
+  const domainsQuery = useQuery<CustomDomain[]>({
+    queryKey,
+    queryFn: () => fetchJsonOrThrow<CustomDomain[]>(url()),
   });
+  const { data: domains = [], isLoading } = domainsQuery;
 
   const createMutation = useMutation({
     mutationFn: async (data: { domain: string }) => {
-      const res = await apiRequest('POST', '/api/custom-booking-domains', data);
+      const res = await apiRequest('POST', url(), data);
       return res.json();
     },
     onSuccess: (data: CustomDomain) => {
-      queryClient.invalidateQueries({ queryKey: ['/api/custom-booking-domains'] });
+      queryClient.invalidateQueries({ queryKey });
       setShowForm(false);
       setDomain('');
       toast({
@@ -54,11 +67,11 @@ export default function CustomBookingDomains() {
 
   const verifyMutation = useMutation({
     mutationFn: async (id: number) => {
-      const res = await apiRequest('POST', `/api/custom-booking-domains/${id}/verify`);
+      const res = await apiRequest('POST', url(`/${id}/verify`));
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/custom-booking-domains'] });
+      queryClient.invalidateQueries({ queryKey });
       toast({ title: 'Domain verified and activated!' });
     },
     onError: (error: Error) => {
@@ -68,11 +81,14 @@ export default function CustomBookingDomains() {
 
   const deleteMutation = useMutation({
     mutationFn: async (id: number) => {
-      await apiRequest('DELETE', `/api/custom-booking-domains/${id}`);
+      await apiRequest('DELETE', url(`/${id}`));
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/custom-booking-domains'] });
+      queryClient.invalidateQueries({ queryKey });
       toast({ title: 'Domain removed' });
+    },
+    onError: (error: Error) => {
+      toast({ title: "Couldn't remove the domain", description: error.message, variant: 'destructive' });
     },
   });
 
@@ -93,7 +109,15 @@ export default function CustomBookingDomains() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {isLoading ? (
+        {domainsQuery.isError ? (
+          <ErrorState
+            compact
+            what="the custom booking domains"
+            error={domainsQuery.error}
+            onRetry={() => domainsQuery.refetch()}
+            isRetrying={domainsQuery.isFetching}
+          />
+        ) : isLoading ? (
           <p className="text-sm text-muted-foreground">Loading...</p>
         ) : domains.length === 0 && !showForm ? (
           <p className="text-sm text-muted-foreground">No custom booking domains configured.</p>

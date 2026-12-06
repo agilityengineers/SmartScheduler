@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { storage } from '../storage';
 import { logAuditEvent } from './auditLog';
+import { organizationScopeFor } from '../utils/organizationScope';
 
 const router = Router();
 
@@ -9,15 +10,10 @@ const router = Router();
  */
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
-
-    const policies = await storage.getDataRetentionPolicies(user.organizationId);
+    const policies = await storage.getDataRetentionPolicies(scope.organizationId);
     res.json(policies);
   } catch (error) {
     res.status(500).json({ message: 'Error fetching retention policies' });
@@ -29,13 +25,8 @@ router.get('/', async (req: Request, res: Response) => {
  */
 router.post('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
-
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
     const { entityType, retentionDays } = req.body;
 
@@ -49,7 +40,7 @@ router.post('/', async (req: Request, res: Response) => {
     }
 
     const policy = await storage.createDataRetentionPolicy({
-      organizationId: user.organizationId,
+      organizationId: scope.organizationId,
       entityType,
       retentionDays,
     });
@@ -69,6 +60,12 @@ router.put('/:id', async (req: Request, res: Response) => {
   try {
     const policyId = parseInt(req.params.id);
     const { retentionDays, isActive } = req.body;
+
+    // Only an admin of the organization the policy belongs to may change it.
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
+    const owned = (await storage.getDataRetentionPolicies(scope.organizationId)).some(p => p.id === policyId);
+    if (!owned) return res.status(404).json({ message: 'Policy not found' });
 
     const updateData: any = {};
     if (retentionDays !== undefined) updateData.retentionDays = retentionDays;
@@ -91,6 +88,13 @@ router.put('/:id', async (req: Request, res: Response) => {
 router.delete('/:id', async (req: Request, res: Response) => {
   try {
     const policyId = parseInt(req.params.id);
+
+    // Only an admin of the organization the policy belongs to may delete it.
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
+    const owned = (await storage.getDataRetentionPolicies(scope.organizationId)).some(p => p.id === policyId);
+    if (!owned) return res.status(404).json({ message: 'Policy not found' });
+
     await storage.deleteDataRetentionPolicy(policyId);
 
     await logAuditEvent(req, 'retention_policy_delete', 'data_retention_policy', policyId);
@@ -109,15 +113,11 @@ router.post('/:id/run', async (req: Request, res: Response) => {
     const policyId = parseInt(req.params.id);
     const { dryRun } = req.body;
 
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (user?.role !== 'admin' && user?.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
     // Find the policy
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
-    const policies = await storage.getDataRetentionPolicies(user.organizationId);
+    const policies = await storage.getDataRetentionPolicies(scope.organizationId);
     const policy = policies.find(p => p.id === policyId);
     if (!policy) return res.status(404).json({ message: 'Policy not found' });
     if (!policy.isActive) return res.status(400).json({ message: 'Policy is inactive' });
@@ -139,7 +139,7 @@ router.post('/:id/run', async (req: Request, res: Response) => {
     // Execute retention based on entity type
     let deletedCount = 0;
     if (policy.entityType === 'audit_logs') {
-      deletedCount = await storage.deleteAuditLogsBefore(cutoffDate, user.organizationId);
+      deletedCount = await storage.deleteAuditLogsBefore(cutoffDate, scope.organizationId);
     }
     // Other entity types can be added as needed
 

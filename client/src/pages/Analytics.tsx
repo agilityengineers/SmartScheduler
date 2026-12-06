@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { ErrorState } from '@/components/ui/error-state';
 import AppHeader from '@/components/layout/AppHeader';
 import Sidebar from '@/components/layout/Sidebar';
 import MobileNavigation from '@/components/layout/MobileNavigation';
@@ -36,9 +37,10 @@ const COLORS = ['#6366f1', '#8b5cf6', '#a78bfa', '#c4b5fd', '#ddd6fe', '#ede9fe'
 export default function Analytics() {
   const [showCreateModal, setShowCreateModal] = useState(false);
 
-  const { data: analytics, isLoading } = useQuery<AnalyticsData>({
+  const analyticsQuery = useQuery<AnalyticsData>({
     queryKey: ['/api/analytics/overview'],
   });
+  const { data: analytics, isLoading } = analyticsQuery;
 
   const handleCreateEvent = () => {
     setShowCreateModal(true);
@@ -64,7 +66,16 @@ export default function Analytics() {
               Analytics
             </h1>
 
-            {isLoading ? (
+            {analyticsQuery.isError ? (
+              // The request failed: say so. "No analytics data available yet"
+              // below is only for a successful, empty answer.
+              <ErrorState
+                what="your analytics"
+                error={analyticsQuery.error}
+                onRetry={() => analyticsQuery.refetch()}
+                isRetrying={analyticsQuery.isFetching}
+              />
+            ) : isLoading ? (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                 {[...Array(4)].map((_, i) => (
                   <Card key={i}>

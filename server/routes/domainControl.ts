@@ -3,6 +3,7 @@ import dns from 'dns/promises';
 import { storage } from '../storage';
 import crypto from 'crypto';
 import { logAuditEvent } from './auditLog';
+import { organizationScopeFor } from '../utils/organizationScope';
 
 const router = Router();
 
@@ -11,15 +12,10 @@ const router = Router();
  */
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
-
-    const domains = await storage.getDomainControls(user.organizationId);
+    const domains = await storage.getDomainControls(scope.organizationId);
     res.json(domains);
   } catch (error) {
     res.status(500).json({ message: 'Error fetching domain controls' });
@@ -31,13 +27,8 @@ router.get('/', async (req: Request, res: Response) => {
  */
 router.post('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
-
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
     const { domain, autoJoin } = req.body;
     if (!domain) return res.status(400).json({ message: 'Domain is required' });
@@ -53,7 +44,7 @@ router.post('/', async (req: Request, res: Response) => {
     const verificationToken = `smartscheduler-verify-${crypto.randomBytes(16).toString('hex')}`;
 
     const control = await storage.createDomainControl({
-      organizationId: user.organizationId,
+      organizationId: scope.organizationId,
       domain: normalizedDomain,
       verificationToken,
       autoJoin: autoJoin || false,
@@ -79,17 +70,12 @@ router.post('/:id/verify', async (req: Request, res: Response) => {
     const controlId = parseInt(req.params.id);
     if (isNaN(controlId)) return res.status(400).json({ message: 'Invalid domain control ID' });
 
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
-
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
     // Scope the lookup to the caller's organization so one org cannot verify
     // another organization's domain control by guessing its ID.
-    const controls = await storage.getDomainControls(user.organizationId);
+    const controls = await storage.getDomainControls(scope.organizationId);
     const control = controls.find(c => c.id === controlId);
     if (!control) return res.status(404).json({ message: 'Domain control not found' });
 
@@ -139,16 +125,11 @@ router.put('/:id', async (req: Request, res: Response) => {
     const controlId = parseInt(req.params.id);
     if (isNaN(controlId)) return res.status(400).json({ message: 'Invalid domain control ID' });
 
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
-
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
     // Enforce that the control belongs to the caller's organization.
-    const controls = await storage.getDomainControls(user.organizationId);
+    const controls = await storage.getDomainControls(scope.organizationId);
     const existing = controls.find(c => c.id === controlId);
     if (!existing) return res.status(404).json({ message: 'Domain control not found' });
 
@@ -170,16 +151,11 @@ router.delete('/:id', async (req: Request, res: Response) => {
     const controlId = parseInt(req.params.id);
     if (isNaN(controlId)) return res.status(400).json({ message: 'Invalid domain control ID' });
 
-    const userId = (req.session as any)?.userId;
-    const user = await storage.getUser(userId);
-    if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
-
-    if (user.role !== 'admin' && user.role !== 'company_admin') {
-      return res.status(403).json({ message: 'Insufficient permissions' });
-    }
+    const scope = await organizationScopeFor(req);
+    if (!scope.ok) return res.status(scope.status).json(scope.body);
 
     // Enforce that the control belongs to the caller's organization.
-    const controls = await storage.getDomainControls(user.organizationId);
+    const controls = await storage.getDomainControls(scope.organizationId);
     const existing = controls.find(c => c.id === controlId);
     if (!existing) return res.status(404).json({ message: 'Domain control not found' });
 

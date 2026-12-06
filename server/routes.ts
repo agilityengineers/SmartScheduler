@@ -8435,6 +8435,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Phase 5: Enterprise & Compliance
   app.use('/api/audit-logs', authMiddleware, auditLogRoutes);
+  // The SCIM endpoints authenticate with a per-organization bearer token, but
+  // the config endpoints under /api/scim/config are the admin screen's: they
+  // create and revoke that token, so they need a signed-in session.
+  app.use('/api/scim/config', authMiddleware);
   app.use('/api/scim', scimRoutes); // SCIM has its own auth (bearer token)
   app.use('/api/domain-controls', authMiddleware, domainControlRoutes);
   app.use('/api/data-retention', authMiddleware, dataRetentionRoutes);
