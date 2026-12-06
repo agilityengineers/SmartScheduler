@@ -200,39 +200,39 @@ export function useDisconnectCalendar(calendarType: 'google' | 'outlook' | 'ical
   });
 }
 
-// Updated to support syncing a specific calendar integration
+// Re-syncs one calendar integration (or, with no id, every calendar of that
+// type) and refreshes the integration list so its status and "last synced"
+// time reflect what actually happened.
 export function useSyncCalendar(calendarType: 'google' | 'outlook' | 'ical' | 'icloud', integrationId?: number) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
   return useMutation({
     mutationFn: async (id?: number) => {
-      // If an ID is passed to the mutation function, use it; otherwise use the integrationId from the hook params
       const calendarId = id || integrationId;
-      
-      let url = '/api/sync';
-      const body = { calendarType };
-      
-      if (calendarId) {
-        url = `/api/sync/${calendarId}`;
-      }
-      
-      const res = await apiRequest('POST', url, body);
+      // The id travels in the body: POST /api/sync is the only sync route.
+      // This used to post to /api/sync/:id, which does not exist.
+      const body = calendarId ? { calendarType, integrationId: calendarId } : { calendarType };
+      const res = await apiRequest('POST', '/api/sync', body);
       return res.json();
     },
     onSuccess: () => {
       toast({
-        title: "Success!",
-        description: `Successfully synced ${calendarType} calendar`,
+        title: "Calendar synced",
+        description: "Your events are up to date.",
       });
-      queryClient.invalidateQueries({ queryKey: ['/api/events'] });
     },
     onError: (error) => {
       toast({
-        title: `Error syncing ${calendarType} calendar`,
+        title: "Calendar sync failed",
         description: error.message,
         variant: "destructive",
       });
+    },
+    onSettled: () => {
+      // Success or failure, the server has recorded a new sync status.
+      queryClient.invalidateQueries({ queryKey: ['/api/integrations'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/events'] });
     },
   });
 }

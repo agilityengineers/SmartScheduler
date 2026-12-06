@@ -12,7 +12,7 @@ import {
   placeBookingOnCalendar,
   releaseBookingCalendarEvent,
 } from '../utils/bookingCalendarService';
-import { calendarSyncService } from '../utils/calendarSyncService';
+import { getBusyForUsers, overlapsBusy, calendarVerificationRequired } from '../utils/calendarBusyService';
 import { makeRateLimitStore } from '../utils/pgRateLimitStore';
 import { pool } from '../db';
 
@@ -714,18 +714,21 @@ router.post('/:path(*)/booking/:slug', publicBookingLimiter, async (req, res) =>
       const bufferBeforeTime = new Date(startTime.getTime() - bufferBefore * 60 * 1000);
       const bufferAfterTime = new Date(endTime.getTime() + bufferAfter * 60 * 1000);
 
-      // Refresh the host's external calendars before the final conflict check.
-      // Availability was computed when the invitee loaded the page; without this
-      // a slot that filled up in Google/Outlook in the meantime would still be
-      // accepted here, double-booking the host.
-      await calendarSyncService.syncUserCalendars(bookingLink.userId);
+      // Final conflict check against the host's calendars as they are right
+      // now. Availability was computed when the invitee loaded the page; a slot
+      // that filled up in Google/Outlook since then must be refused here. This
+      // reads connected calendars live (see calendarBusyService) instead of
+      // trusting the local mirror, which is what allowed double-bookings when
+      // sync had silently stopped.
+      const busy = await getBusyForUsers([bookingLink.userId], bufferBeforeTime, bufferAfterTime);
 
-      const userEvents = await storage.getEvents(bookingLink.userId, dayStart, dayEnd);
-      const hasConflict = userEvents.some(event => {
-        const eventStart = new Date(event.startTime);
-        const eventEnd = new Date(event.endTime);
-        return (bufferBeforeTime < eventEnd && bufferAfterTime > eventStart);
-      });
+      if (busy.unverified.length > 0 && calendarVerificationRequired()) {
+        return res.status(503).json({
+          message: 'This calendar cannot be checked for conflicts right now. Please try again shortly.'
+        });
+      }
+
+      const hasConflict = overlapsBusy(busy.events, bufferBeforeTime, bufferAfterTime);
 
       if (hasConflict) {
         return res.status(400).json({

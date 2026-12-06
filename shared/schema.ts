@@ -142,9 +142,16 @@ export const calendarIntegrations = pgTable("calendar_integrations", {
   apiKey: text("api_key"), // For API key based integrations
   metadata: jsonb("metadata"), // Additional metadata for integrations (e.g., OAuth type for Zoom)
   settings: jsonb("settings"),
+  // Sync health. `lastSynced` is the last SUCCESSFUL sync; `status` is
+  // 'ok' | 'error' | 'reauth_required' and `error` carries the reason shown on
+  // the integration card. `lastSyncAttemptAt` is what the background poller
+  // claims on, so a failing integration backs off without its "last synced"
+  // time pretending the sync worked.
   status: text("status"),
   scope: text("scope"),
   error: text("error"),
+  lastSyncAttemptAt: timestamp("last_sync_attempt_at"),
+  syncFailureCount: integer("sync_failure_count").default(0),
 });
 
 export const insertCalendarIntegrationSchema = createInsertSchema(calendarIntegrations).pick({

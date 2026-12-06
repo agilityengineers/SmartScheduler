@@ -55,7 +55,9 @@ import { getUniqueUserPath, slugifyName, getCanonicalBookingUrl, resolveUserByPa
 import stripeRoutes from './routes/stripe';
 import stripeProductsManagerRoutes from './routes/stripeProductsManager';
 import bookingPathsRoutes from './routes/bookingPaths';
+import { getBusyForUsers } from './utils/calendarBusyService';
 import { getLastSchemaReport, hasDrift, describeDrift } from './schemaGuard';
+import { calendarSyncService } from './utils/calendarSyncService';
 import adminBookingLinksRoutes from './routes/adminBookingLinks';
 import smartSchedulerWebhookRoutes from './routes/smartSchedulerWebhook';
 import zoomWebhookRoutes from './routes/zoomWebhook';
@@ -3278,6 +3280,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
         accessToken: undefined,
         refreshToken: undefined,
         isConnected: integration.isConnected && !!integration.accessToken,
+        // Sync health for the integration card. `lastSynced` is the last
+        // successful sync; syncStatus/syncError say whether the calendar can
+        // currently be read, so "Connected" no longer hides a dead sync.
+        syncStatus: integration.status || null,
+        syncError: integration.status && integration.status !== 'ok' ? integration.error : null,
+        needsReconnect: integration.status === 'reauth_required',
       }));
       res.json(sanitized);
     } catch (error) {
@@ -3360,6 +3368,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const service = new GoogleCalendarService(req.userId);
       const integration = await service.handleAuthCallback(code, 'primary', calendarName, originDomain);
       console.log('Successfully obtained tokens and created integration');
+
+      // Pull events right away so Meetings is populated (and any problem with
+      // the new grant shows on the card) without waiting for the poller.
+      void calendarSyncService
+        .syncIntegrationDetailed(req.userId, integration.id, 'google')
+        .catch(err => console.error('Initial Google sync failed:', err));
       
       // Set as primary if it's the first Google Calendar for this user
       const googleCalendars = (await storage.getCalendarIntegrations(req.userId))
@@ -5631,8 +5645,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const dayEnd = new Date(startTime);
         dayEnd.setUTCHours(23, 59, 59, 999);
 
-        // Get all events for the user on this day (used for conflict detection)
-        const userEvents = await storage.getEvents(bookingLink.userId, dayStart, dayEnd);
+        // Busy time for the host on this day, read live from connected
+        // calendars rather than from the local mirror alone (see
+        // calendarBusyService). Used for conflict detection below.
+        const { events: userEvents } = await getBusyForUsers([bookingLink.userId], dayStart, dayEnd);
 
         // Check max bookings per day limit using actual bookings, not all calendar events
         const maxBookingsPerDay = bookingLink.maxBookingsPerDay ?? 0; // Default to 0 if null
@@ -6397,119 +6413,66 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Sync API
+  //
+  // Re-syncs the caller's calendars and reports what actually happened to each
+  // one. This used to call syncEvents() with no id, which synced the user's
+  // default calendar whichever one was asked for, then stamped "last synced"
+  // on the requested one.
   app.post('/api/sync', async (req, res) => {
     try {
       const { calendarType, integrationId } = z.object({
-        calendarType: z.enum(['google', 'outlook', 'ical']),
+        calendarType: z.enum(['google', 'outlook', 'ical', 'icloud']),
         integrationId: z.number().optional()
       }).parse(req.body);
-      
-      // If specific integration ID is provided, sync only that one
+
       if (integrationId) {
         const integration = await storage.getCalendarIntegration(integrationId);
         if (!integration || integration.userId !== req.userId || integration.type !== calendarType) {
           return res.status(403).json({ message: 'Not authorized to access this calendar integration' });
         }
-        
-        let success = false;
-        
-        if (calendarType === 'google') {
-          const service = new GoogleCalendarService(req.userId);
-          if (await service.isAuthenticated()) {
-            await service.syncEvents();
-            success = true;
-          }
-        } else if (calendarType === 'outlook') {
-          const service = new OutlookCalendarService(req.userId);
-          if (await service.isAuthenticated()) {
-            await service.syncEvents();
-            success = true;
-          }
-        } else if (calendarType === 'ical') {
-          const service = new ICalendarService(req.userId);
-          if (await service.isAuthenticated()) {
-            await service.syncEvents();
-            success = true;
-          }
+
+        const result = await calendarSyncService.syncIntegrationDetailed(req.userId, integrationId, calendarType);
+        if (result.ok) {
+          return res.json({ message: 'Successfully synced calendar', status: result.status });
         }
-        
-        if (success) {
-          // Update the last synced timestamp
-          await storage.updateCalendarIntegration(integrationId, {
-            lastSynced: new Date()
-          });
-          res.json({ message: `Successfully synced calendar` });
-        } else {
-          res.status(400).json({ message: `Not authenticated with this calendar integration` });
-        }
+        return res.status(result.status === 'reauth_required' ? 409 : 502).json({
+          message: result.status === 'reauth_required'
+            ? 'This calendar needs to be reconnected before it can sync'
+            : `Calendar sync failed: ${result.error || 'unknown error'}`,
+          status: result.status,
+          reason: result.error
+        });
       }
-      // Sync all calendars of the given type
-      else {
-        const integrations = (await storage.getCalendarIntegrations(req.userId))
-          .filter(integration => integration.type === calendarType);
-        
-        if (integrations.length === 0) {
-          return res.status(404).json({ message: `No ${calendarType} calendars found` });
-        }
-        
-        let syncedCount = 0;
-        const failed: number[] = [];
-        
-        // Try to sync each integration
-        for (const integration of integrations) {
-          try {
-            let success = false;
-            
-            if (calendarType === 'google') {
-              const service = new GoogleCalendarService(req.userId);
-              if (await service.isAuthenticated()) {
-                await service.syncEvents();
-                success = true;
-              }
-            } else if (calendarType === 'outlook') {
-              const service = new OutlookCalendarService(req.userId);
-              if (await service.isAuthenticated()) {
-                await service.syncEvents();
-                success = true;
-              }
-            } else if (calendarType === 'ical') {
-              const service = new ICalendarService(req.userId);
-              if (await service.isAuthenticated()) {
-                await service.syncEvents();
-                success = true;
-              }
-            }
-            
-            if (success) {
-              // Update the last synced timestamp
-              await storage.updateCalendarIntegration(integration.id, {
-                lastSynced: new Date()
-              });
-              syncedCount++;
-            } else {
-              failed.push(integration.id);
-            }
-          } catch (err) {
-            console.error(`Error syncing calendar ${integration.id}:`, err);
-            failed.push(integration.id);
-          }
-        }
-        
-        if (syncedCount > 0) {
-          res.json({ 
-            message: `Successfully synced ${syncedCount} calendar(s)`,
-            syncedCount,
-            totalCount: integrations.length,
-            failedIds: failed
-          });
-        } else {
-          res.status(400).json({ 
-            message: `Failed to sync any calendars`,
-            syncedCount: 0,
-            totalCount: integrations.length,
-            failedIds: failed
-          });
-        }
+
+      const integrations = (await storage.getCalendarIntegrations(req.userId))
+        .filter(integration => integration.type === calendarType);
+
+      if (integrations.length === 0) {
+        return res.status(404).json({ message: `No ${calendarType} calendars found` });
+      }
+
+      let syncedCount = 0;
+      const failed: number[] = [];
+      for (const integration of integrations) {
+        const result = await calendarSyncService.syncIntegrationDetailed(req.userId, integration.id, calendarType);
+        if (result.ok) syncedCount++;
+        else failed.push(integration.id);
+      }
+
+      if (syncedCount > 0) {
+        res.json({
+          message: `Successfully synced ${syncedCount} calendar(s)`,
+          syncedCount,
+          totalCount: integrations.length,
+          failedIds: failed
+        });
+      } else {
+        res.status(400).json({
+          message: `Failed to sync any calendars`,
+          syncedCount: 0,
+          totalCount: integrations.length,
+          failedIds: failed
+        });
       }
     } catch (error) {
       res.status(500).json({ message: 'Error syncing calendar', error: (error as Error).message });
@@ -7716,8 +7679,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const dayEnd = new Date(startTime);
         dayEnd.setUTCHours(23, 59, 59, 999);
 
-        // Get all events for the user on this day (used for conflict detection)
-        const userEvents = await storage.getEvents(bookingLink.userId, dayStart, dayEnd);
+        // Busy time for the host on this day, read live from connected
+        // calendars rather than from the local mirror alone (see
+        // calendarBusyService). Used for conflict detection below.
+        const { events: userEvents } = await getBusyForUsers([bookingLink.userId], dayStart, dayEnd);
 
         // Check max bookings per day limit using actual bookings, not all calendar events
         const maxBookingsPerDay = bookingLink.maxBookingsPerDay ?? 0; // Default to 0 if null

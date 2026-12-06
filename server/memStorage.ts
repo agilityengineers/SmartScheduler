@@ -441,7 +441,9 @@ export class MemStorage implements IStorage {
       settings: null,
       status: null,
       scope: null,
-      error: null
+      error: null,
+      lastSyncAttemptAt: null,
+      syncFailureCount: 0
     };
     
     this.calendarIntegrations.set(id, newIntegration);
@@ -471,8 +473,11 @@ export class MemStorage implements IStorage {
     );
 
     if (startDate && endDate) {
+      // Overlap, not containment: an event that starts before the window or
+      // ends after it (all-day, multi-day, crossing midnight) is still busy
+      // inside it.
       return events.filter(
-        (event) => event.startTime >= startDate && event.endTime <= endDate
+        (event) => event.startTime < endDate && event.endTime > startDate
       );
     }
 
@@ -492,7 +497,7 @@ export class MemStorage implements IStorage {
 
     if (startDate && endDate) {
       return events.filter(
-        (event) => event.startTime >= startDate && event.endTime <= endDate
+        (event) => event.startTime < endDate && event.endTime > startDate
       );
     }
 

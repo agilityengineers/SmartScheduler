@@ -51,7 +51,7 @@ import {
   autoLoginTokens, userInvitations,
   outOfOffice, customBookingDomains
 } from '@shared/schema';
-import { eq, and, gte, lte, inArray, desc, sql, asc, count } from 'drizzle-orm';
+import { eq, and, gte, lte, lt, gt, inArray, desc, sql, asc, count } from 'drizzle-orm';
 
 export class PostgresStorage implements IStorage {
   // User operations
@@ -320,8 +320,12 @@ export class PostgresStorage implements IStorage {
       return await db.select().from(events).where(
         and(
           eq(events.userId, userId),
-          gte(events.startTime, startDate),
-          lte(events.endTime, endDate)
+          // Overlap, not containment: an event that starts before the window
+          // or ends after it (all-day, multi-day, crossing midnight) is still
+          // busy inside it. Containment also made calendar sync re-create any
+          // event straddling the edge of its window on every run.
+          lt(events.startTime, endDate),
+          gt(events.endTime, startDate)
         )
       );
     }
@@ -338,8 +342,8 @@ export class PostgresStorage implements IStorage {
       return await db.select().from(events).where(
         and(
           inArray(events.userId, userIds),
-          gte(events.startTime, startDate),
-          lte(events.endTime, endDate)
+          lt(events.startTime, endDate),
+          gt(events.endTime, startDate)
         )
       );
     }

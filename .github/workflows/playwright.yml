@@ -66,7 +66,9 @@ jobs:
       - name: Push database schema
         run: npm run db:push
 
-      # Fast server-side checks that need no browser.
+      # Fast server-side checks: availability against a busy calendar, slug
+      # scoping, the booking webhook contract (in-memory), then the schema
+      # guard and an end-to-end booking over HTTP (Postgres).
       - name: Server checks (in-memory)
         run: npm run test:server
 

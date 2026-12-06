@@ -1,6 +1,6 @@
 import { Event, BookingLink, User, Booking } from '@shared/schema';
 import { storage } from '../storage';
-import { calendarSyncService } from './calendarSyncService';
+import { getBusyForUsers, calendarVerificationRequired } from './calendarBusyService';
 import { addMinutes, parseISO, format, startOfDay, endOfDay } from 'date-fns';
 import { formatInTimeZone, toZonedTime } from 'date-fns-tz';
 import { getCurrentTimezoneOffset } from '../../shared/timezones';
@@ -50,15 +50,18 @@ export class TeamSchedulingService {
    * @returns Array of available time slots
    */
   /**
-   * Syncs the user's external calendars (Google, Outlook, etc.) to ensure we have the latest events
-   * @param userId The user ID whose calendar to sync
-   * @param startDate Start date range for checking
-   * @param endDate End date range for checking
+   * Everything that makes these users busy in the window: external calendars
+   * read live where the provider supports it, plus locally stored events.
+   * `blocked` is set when calendar verification is required and a calendar
+   * could not be read, in which case no slots should be offered.
    */
-  private async syncExternalCalendars(userId: number, startDate: Date, endDate: Date): Promise<void> {
-    // Delegates to the shared sync service, which is also what the background
-    // poller and the booking conflict check use.
-    await calendarSyncService.syncUserCalendars(userId);
+  private async loadBusy(userIds: number[], startDate: Date, endDate: Date): Promise<{ events: Event[]; blocked: boolean }> {
+    const { events, unverified } = await getBusyForUsers(userIds, startDate, endDate);
+    const blocked = unverified.length > 0 && calendarVerificationRequired();
+    if (blocked) {
+      console.warn('[TEAM_SCHEDULING] Calendar verification required and a calendar could not be read; offering no slots');
+    }
+    return { events, blocked };
   }
 
   async findCommonAvailability(
@@ -77,15 +80,10 @@ export class TeamSchedulingService {
     console.log(`[DEBUG] startDate: ${startDate}, endDate: ${endDate}`);
     console.log(`[DEBUG] duration: ${duration} mins, buffers: ${bufferBefore}/${bufferAfter} mins`);
     
-    // First, sync all external calendars to ensure we have up-to-date data (in parallel)
-    await Promise.allSettled(
-      teamMembers.map(userId =>
-        this.syncExternalCalendars(userId, startDate, endDate)
-      )
-    );
-    
-    // Get all events for team members in the date range (using batch loading to avoid N+1)
-    const allEvents = await storage.getEventsByUserIds(teamMembers, startDate, endDate);
+    // Busy time for every member: connected calendars are read live for this
+    // window rather than trusted from the local mirror.
+    const { events: allEvents, blocked } = await this.loadBusy(teamMembers, startDate, endDate);
+    if (blocked) return [];
 
     // Get users for working hours
     const users: User[] = [];
@@ -467,9 +465,12 @@ export class TeamSchedulingService {
         const eventStart = new Date(event.startTime);
         const eventEnd = new Date(event.endTime);
         
-        // Check if event overlaps with slot (including buffers)
+        // Check if event overlaps with slot (including buffers). Touching
+        // edges are not an overlap: a meeting that ends at 11:00 leaves the
+        // 11:00 slot free, as it already did in the other availability paths
+        // and in the booking-time conflict check.
         return (
-          (slotStartWithBuffer <= eventEnd && slotEndWithBuffer >= eventStart)
+          (slotStartWithBuffer < eventEnd && slotEndWithBuffer > eventStart)
         );
       });
     });
@@ -547,11 +548,7 @@ export class TeamSchedulingService {
       throw new Error('No team members available for assignment');
     }
     
-    // First sync external calendars for all team members to ensure we have up-to-date data
-    for (const userId of teamMemberIds) {
-      await this.syncExternalCalendars(userId, startTime, endTime);
-    }
-    
+
     // Phase 4: Get weights for weighted round-robin
     const weights = (bookingLink.teamMemberWeights as Record<string, number>) || {};
 
@@ -563,8 +560,10 @@ export class TeamSchedulingService {
         const pooledBufferStart = new Date(startTime.getTime() - bufferBefore * 60 * 1000);
         const pooledBufferEnd = new Date(endTime.getTime() + bufferAfter * 60 * 1000);
 
+        const { events: pooledBusy } = await getBusyForUsers(teamMemberIds, pooledBufferStart, pooledBufferEnd);
+
         for (const userId of teamMemberIds) {
-          const events = await storage.getEvents(userId, pooledBufferStart, pooledBufferEnd);
+          const events = pooledBusy.filter(event => event.userId === userId);
           const hasConflict = events.some(event => {
             const eventStart = new Date(event.startTime);
             const eventEnd = new Date(event.endTime);
@@ -739,15 +738,9 @@ export class TeamSchedulingService {
     console.log(`[DEBUG] Finding ANY member availability with timezone: ${timezone}`);
     console.log(`[DEBUG] Team members: ${teamMembers.join(', ')}`);
     
-    // First, sync all external calendars to ensure we have up-to-date data (in parallel)
-    await Promise.allSettled(
-      teamMembers.map(userId =>
-        this.syncExternalCalendars(userId, startDate, endDate)
-      )
-    );
-    
-    // BATCH LOAD: Get all events for all team members at once (avoids N+1)
-    const allEvents = await storage.getEventsByUserIds(teamMembers, startDate, endDate);
+    // Busy time for every member, read live from connected calendars.
+    const { events: allEvents, blocked } = await this.loadBusy(teamMembers, startDate, endDate);
+    if (blocked) return [];
     
     // BATCH LOAD: Get all settings for all team members at once
     const memberEventsMap = new Map<number, Event[]>();
@@ -869,13 +862,9 @@ export class TeamSchedulingService {
 
     const allMembers = Array.from(new Set([...collectiveMembers, ...rotatingMembers]));
 
-    // Sync external calendars for all members
-    await Promise.allSettled(
-      allMembers.map(userId => this.syncExternalCalendars(userId, startDate, endDate))
-    );
-
-    // Batch load all events
-    const allEvents = await storage.getEventsByUserIds(allMembers, startDate, endDate);
+    // Busy time for every member, read live from connected calendars.
+    const { events: allEvents, blocked } = await this.loadBusy(allMembers, startDate, endDate);
+    if (blocked) return [];
 
     // Build per-member events map (events + time blocks)
     const memberEventsMap = new Map<number, Event[]>();

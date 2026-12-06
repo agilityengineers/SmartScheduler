@@ -9,7 +9,27 @@ import {
 } from '../utils/oauthUtils';
 import { google } from 'googleapis';
 import * as crypto from 'crypto';
+import { fromZonedTime } from 'date-fns-tz';
 import { markCalendarDisconnected } from '../utils/calendarDisconnectNotifier';
+import { CalendarAuthError, isCalendarAuthError, looksLikeAuthFailure, describeProviderError } from './errors';
+
+/** A busy block read straight from the provider, in UTC. */
+export interface BusyInterval {
+  start: Date;
+  end: Date;
+}
+
+// The two places this service talks to Google. Kept behind one object so the
+// availability tests can stand in a calendar with known busy blocks instead of
+// needing a live Google account.
+export const googleApi = {
+  calendarFor(auth: any): any {
+    return google.calendar({ version: 'v3', auth });
+  },
+  refreshAccessToken(refreshToken: string): Promise<any> {
+    return refreshGoogleAccessToken(refreshToken);
+  },
+};
 
 export class GoogleCalendarService {
   private userId: number;
@@ -113,13 +133,13 @@ export class GoogleCalendarService {
         oauth2Client.setCredentials(tokens);
         
         // Create Calendar client
-        const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+        const calendar = googleApi.calendarFor(oauth2Client);
         
         // Get calendar list to find the primary calendar
         const calendarList = await calendar.calendarList.list();
         
         if (calendarList.data.items && calendarList.data.items.length > 0) {
-          const primaryCalendar = calendarList.data.items.find(c => c.primary) || calendarList.data.items[0];
+          const primaryCalendar = calendarList.data.items.find((c: any) => c.primary) || calendarList.data.items[0];
           
           if (primaryCalendar) {
             calendarId = primaryCalendar.id || 'primary';
@@ -143,8 +163,13 @@ export class GoogleCalendarService {
       ...(refreshToken ? { refreshToken } : {}),
       expiresAt,
       calendarId: calendarId,
-      lastSynced: new Date(),
       isConnected: true,
+      // A fresh grant clears any earlier sync failure. `lastSynced` is left
+      // alone: it is only ever set by a sync that actually completed (the
+      // callback route starts one straight after this).
+      status: 'ok',
+      error: null,
+      syncFailureCount: 0,
     };
 
     // Reconnecting the same Google calendar used to append a new row each time,
@@ -290,7 +315,7 @@ export class GoogleCalendarService {
     });
     
     // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+    const calendar = googleApi.calendarFor(oauth2Client);
     
     // Prepare the event for Google Calendar API
     const calendarId = integration.calendarId || 'primary';
@@ -395,7 +420,7 @@ export class GoogleCalendarService {
       if (options.createMeetLink) {
         const generated =
           response.data.hangoutLink ||
-          response.data.conferenceData?.entryPoints?.find(ep => ep.entryPointType === 'video')?.uri;
+          response.data.conferenceData?.entryPoints?.find((ep: any) => ep.entryPointType === 'video')?.uri;
         if (generated) {
           meetingUrl = generated;
           console.log('[GoogleCalendarService] Google Meet link created:', generated);
@@ -511,7 +536,7 @@ export class GoogleCalendarService {
     }
     
     // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+    const calendar = googleApi.calendarFor(oauth2Client);
     
     // Prepare the event for Google Calendar API
     const calendarId = integration ? (integration.calendarId || 'primary') : 'primary';
@@ -668,7 +693,7 @@ export class GoogleCalendarService {
     }
     
     // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+    const calendar = googleApi.calendarFor(oauth2Client);
     
     // Prepare the event for Google Calendar API
     const calendarId = integration ? (integration.calendarId || 'primary') : 'primary';
@@ -694,6 +719,151 @@ export class GoogleCalendarService {
     return storage.deleteEvent(eventId);
   }
 
+  /**
+   * Loads one of this user's Google integrations and returns an authorized
+   * Calendar client for it, refreshing the access token first when it has
+   * expired.
+   *
+   * Always works on the integration it was asked for. Sync used to check
+   * authentication against the user's *primary* Google row and then sync a
+   * different one, so a stale duplicate row could block (or vouch for) a
+   * healthy one.
+   *
+   * Throws CalendarAuthError when the grant is dead and only a reconnect will
+   * fix it.
+   */
+  private async authorize(integrationId: number): Promise<{ integration: CalendarIntegration; calendar: any; calendarId: string }> {
+    const integration = await storage.getCalendarIntegration(integrationId);
+
+    if (!integration || integration.userId !== this.userId || integration.type !== 'google') {
+      throw new Error('Invalid calendar integration ID');
+    }
+    if (!integration.isConnected) {
+      throw new Error('Calendar is not connected');
+    }
+    if (!integration.accessToken && !integration.refreshToken) {
+      throw new CalendarAuthError('No Google credentials are stored for this calendar. Reconnect it.');
+    }
+
+    const expired = !integration.accessToken ||
+      (integration.expiresAt && new Date(integration.expiresAt) < new Date());
+
+    if (expired) {
+      if (!integration.refreshToken) {
+        throw new CalendarAuthError(
+          'Google access expired and no refresh token is stored. Reconnect the calendar.'
+        );
+      }
+      try {
+        const credentials = await googleApi.refreshAccessToken(integration.refreshToken);
+        if (credentials?.access_token) {
+          const expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
+          await storage.updateCalendarIntegration(integration.id, {
+            accessToken: credentials.access_token,
+            refreshToken: credentials.refresh_token || integration.refreshToken,
+            expiresAt
+          });
+          integration.accessToken = credentials.access_token;
+          if (credentials.refresh_token) integration.refreshToken = credentials.refresh_token;
+          integration.expiresAt = expiresAt;
+        }
+      } catch (error) {
+        console.error('[GoogleCalendarService] Error refreshing token:', describeProviderError(error));
+        if (looksLikeAuthFailure(error)) {
+          throw new CalendarAuthError(
+            `Google no longer accepts this connection (${describeProviderError(error)}). Reconnect the calendar.`,
+            error
+          );
+        }
+        throw new Error(`Could not refresh the Google access token: ${describeProviderError(error)}`);
+      }
+    }
+
+    const oauth2Client = createGoogleOAuth2Client();
+    oauth2Client.setCredentials({
+      access_token: integration.accessToken,
+      refresh_token: integration.refreshToken,
+      expiry_date: integration.expiresAt ? new Date(integration.expiresAt).getTime() : undefined
+    });
+
+    return {
+      integration,
+      calendar: googleApi.calendarFor(oauth2Client),
+      calendarId: integration.calendarId || 'primary'
+    };
+  }
+
+  /** Normalises whatever a Google call threw into a typed, readable error. */
+  private toProviderError(action: string, error: unknown): Error {
+    if (isCalendarAuthError(error)) return error;
+    if (looksLikeAuthFailure(error)) {
+      return new CalendarAuthError(
+        `Google rejected the stored credentials (${describeProviderError(error)}). Reconnect the calendar.`,
+        error
+      );
+    }
+    return new Error(`${action}: ${describeProviderError(error)}`);
+  }
+
+  /**
+   * Reads the busy blocks for one integration directly from Google for the
+   * given window. This is what availability and the booking conflict check
+   * use, so they no longer depend on the local mirror being fresh.
+   *
+   * Uses events.list rather than freebusy.query on purpose: the app only holds
+   * the calendar.events scope, which freebusy.query does not accept. The same
+   * rules Google applies to free/busy are applied here - cancelled events,
+   * events marked "Free", and invitations the owner declined do not block.
+   */
+  async getBusyIntervals(integrationId: number, timeMin: Date, timeMax: Date): Promise<BusyInterval[]> {
+    const { calendar, calendarId } = await this.authorize(integrationId);
+
+    try {
+      const busy: BusyInterval[] = [];
+      let pageToken: string | undefined = undefined;
+
+      do {
+        const response: any = await calendar.events.list({
+          calendarId,
+          timeMin: timeMin.toISOString(),
+          timeMax: timeMax.toISOString(),
+          singleEvents: true,
+          showDeleted: false,
+          maxResults: 2500,
+          pageToken
+        });
+
+        const calendarTimeZone: string = response.data.timeZone || 'UTC';
+
+        for (const item of response.data.items || []) {
+          if (!item.start || !item.end) continue;
+          if (item.status === 'cancelled') continue;
+          if (item.transparency === 'transparent') continue;
+          const self = (item.attendees || []).find((a: any) => a.self);
+          if (self && self.responseStatus === 'declined') continue;
+
+          // All-day events carry a bare date. It means midnight-to-midnight in
+          // the calendar's own timezone, not in UTC.
+          const start = item.start.dateTime
+            ? new Date(item.start.dateTime)
+            : fromZonedTime(`${item.start.date}T00:00:00`, item.start.timeZone || calendarTimeZone);
+          const end = item.end.dateTime
+            ? new Date(item.end.dateTime)
+            : fromZonedTime(`${item.end.date}T00:00:00`, item.end.timeZone || calendarTimeZone);
+
+          if (isNaN(start.getTime()) || isNaN(end.getTime())) continue;
+          busy.push({ start, end });
+        }
+
+        pageToken = response.data.nextPageToken || undefined;
+      } while (pageToken);
+
+      return busy;
+    } catch (error) {
+      throw this.toProviderError('Could not read busy times from Google Calendar', error);
+    }
+  }
+
   // Helper method to safely convert date strings from Google Calendar
   private safelyConvertToDate(dateValue: string | null | undefined): Date {
     if (!dateValue) {
@@ -704,80 +874,20 @@ export class GoogleCalendarService {
   
   async syncEvents(integrationId?: number): Promise<void> {
     console.log('[GoogleCalendarService] Syncing events with Google Calendar');
-    
-    let integration;
-    
-    if (integrationId) {
-      // If integrationId is provided, sync that specific integration
-      integration = await storage.getCalendarIntegration(integrationId);
-      
-      if (!integration || integration.userId !== this.userId || integration.type !== 'google') {
-        throw new Error('Invalid calendar integration ID');
-      }
-      
-      if (!integration.isConnected) {
-        throw new Error('Calendar is not connected');
-      }
-    }
-    else {
-      // Otherwise sync the current integration
+
+    // With no id, fall back to the user's default Google integration.
+    let targetId = integrationId;
+    if (!targetId) {
       if (!await this.isAuthenticated()) {
         throw new Error('Not authenticated with Google Calendar');
       }
-  
       if (!this.integration) {
         throw new Error('No active Google Calendar integration');
       }
-      
-      integration = this.integration;
+      targetId = this.integration.id;
     }
-    
-    // Create OAuth2 client with the integration's credentials
-    const oauth2Client = createGoogleOAuth2Client();
-    
-    // Check if token needs refreshing
-    if (integration.expiresAt && new Date(integration.expiresAt) < new Date()) {
-      console.log('[GoogleCalendarService] Token expired, refreshing...');
-      try {
-        if (!integration.refreshToken) {
-          throw new Error('No refresh token available');
-        }
-        
-        const credentials = await refreshGoogleAccessToken(integration.refreshToken);
-        
-        // Update the integration with new tokens
-        if (credentials.access_token) {
-          await storage.updateCalendarIntegration(integration.id, {
-            accessToken: credentials.access_token,
-            refreshToken: credentials.refresh_token || integration.refreshToken,
-            expiresAt: new Date(credentials.expiry_date || Date.now() + 3600 * 1000)
-          });
-          
-          // Update the integration object too
-          integration.accessToken = credentials.access_token;
-          if (credentials.refresh_token) {
-            integration.refreshToken = credentials.refresh_token;
-          }
-          integration.expiresAt = new Date(credentials.expiry_date || Date.now() + 3600 * 1000);
-        }
-      } catch (error) {
-        console.error('[GoogleCalendarService] Error refreshing token:', error);
-        throw new Error('Failed to refresh Google Calendar token');
-      }
-    }
-    
-    // Set credentials from the integration
-    oauth2Client.setCredentials({
-      access_token: integration.accessToken,
-      refresh_token: integration.refreshToken,
-      expiry_date: integration.expiresAt ? integration.expiresAt.getTime() : undefined
-    });
-    
-    // Create Calendar client
-    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
-    
-    // Prepare the event for Google Calendar API
-    const calendarId = integration.calendarId || 'primary';
+
+    const { integration, calendar, calendarId } = await this.authorize(targetId);
     console.log('[GoogleCalendarService] Using calendar ID:', calendarId);
     
     // Set sync window to last 30 days and next 90 days
@@ -934,11 +1044,11 @@ export class GoogleCalendarService {
       
       console.log('[GoogleCalendarService] Sync completed successfully');
     } catch (error: any) {
-      console.error('[GoogleCalendarService] Error syncing events with Google Calendar:', error);
-      if (error.response) {
-        console.error('[GoogleCalendarService] Error response:', error.response.data);
-      }
-      throw new Error('Failed to sync events with Google Calendar');
+      console.error('[GoogleCalendarService] Error syncing events with Google Calendar:', describeProviderError(error));
+      // Keep the cause. This used to be flattened to "Failed to sync events",
+      // which is why a dead grant looked the same as a network blip and was
+      // retried forever behind a card that still said "Connected".
+      throw this.toProviderError('Failed to sync events with Google Calendar', error);
     }
   }
 
@@ -960,6 +1070,10 @@ export class GoogleCalendarService {
       accessToken: null,
       refreshToken: null,
       expiresAt: null,
+      // A deliberate disconnect is not a calendar waiting to be reconnected.
+      status: null,
+      error: null,
+      syncFailureCount: 0,
     });
   }
 
