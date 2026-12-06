@@ -26,6 +26,9 @@ export const useUpdateSettings = () => {
     onSuccess: () => {
       // Invalidate settings cache
       queryClient.invalidateQueries({ queryKey: ['/api/settings'] });
+      // The account's timezone is part of the current user; a change in
+      // Settings has to reach every screen that shows times.
+      queryClient.invalidateQueries({ queryKey: ['/api/users/current'] });
     },
   });
 };

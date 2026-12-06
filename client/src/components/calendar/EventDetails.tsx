@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { useUpdateEvent, useDeleteEvent } from '@/hooks/useEvents';
 import { Event } from '@shared/schema';
 import { Button } from '@/components/ui/button';
-import { formatDateTime, formatDateTimeRange } from '@/hooks/useTimeZone';
+import { formatDateTime, formatDateTimeRange, useCurrentTimeZone } from '@/hooks/useTimeZone';
 import { formatReminderTimes } from '@/hooks/useReminders';
 import {
   Dialog,
@@ -36,6 +36,8 @@ export default function EventDetails({
   const { mutate: deleteEvent, isPending: isDeleting } = useDeleteEvent();
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Shown in the viewer's stored timezone, like the list and the calendar.
+  const { timeZone } = useCurrentTimeZone();
 
   if (!event) return null;
 
@@ -93,7 +95,7 @@ export default function EventDetails({
               <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2">
                 <CalendarIcon className="h-5 w-5" />
                 <div className="font-medium">
-                  {formatDateTime(event.startTime, event.timezone ?? undefined, 'PPPP')}
+                  {formatDateTime(event.startTime, timeZone, 'PPPP')}
                 </div>
                 
                 <Clock className="h-5 w-5" />
@@ -101,13 +103,13 @@ export default function EventDetails({
                   {formatDateTimeRange(
                     event.startTime,
                     event.endTime,
-                    event.timezone ?? undefined,
+                    timeZone,
                     { sameDayTimeOnly: true, timeFormat: 'h:mm a' }
                   )}
                 </div>
                 
                 <Globe className="h-5 w-5" />
-                <div>{event.timezone || 'UTC'}</div>
+                <div>{timeZone}</div>
               </div>
             </div>
           </Card>

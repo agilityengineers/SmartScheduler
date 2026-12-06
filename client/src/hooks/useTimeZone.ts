@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
-import { format, formatISO, addMinutes, differenceInMinutes } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
+import { useQuery } from '@tanstack/react-query';
+import { format } from 'date-fns';
+import { toZonedTime, formatInTimeZone } from 'date-fns-tz';
+import { isValidTimeZone } from '@/lib/calendarRange';
 
 export interface TimeZone {
   id: string;
@@ -107,71 +109,67 @@ export function convertTimeZone(date: Date | string, fromTimeZone: string, toTim
   }
 }
 
+/** The timezone this browser is in. Never the server's. */
+export function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** "UTC-05:00" for a timezone right now (DST-aware). */
+function currentOffsetLabel(timeZone: string): string {
+  try {
+    return `UTC${formatInTimeZone(new Date(), timeZone, 'xxx')}`;
+  } catch {
+    return 'UTC+00:00';
+  }
+}
+
 /**
- * Hook to get the user's current timezone
- * @returns Object containing the current timezone and loading state
+ * The signed-in user's timezone: the one value stored for the account and
+ * shown in Settings, which every screen should display times in. Falls back
+ * to the browser's timezone while it loads or when nobody is signed in.
+ *
+ * This used to ask the server to "detect" a timezone, and the server could
+ * only report its own clock's zone - UTC in production - which is why the
+ * Meetings calendar opened in UTC for an Eastern account.
  */
 export function useCurrentTimeZone() {
-  const [timeZone, setTimeZone] = useState<string>(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
-  const [isLoading, setIsLoading] = useState(true);
-  const [timeZoneOffset, setTimeZoneOffset] = useState<string>('UTC+0');
-  const [error, setError] = useState<Error | null>(null);
+  const { data, isLoading, error } = useQuery<{ timezone?: string | null } | null>({
+    queryKey: ['/api/users/current'],
+    queryFn: async () => {
+      const res = await fetch('/api/users/current', { credentials: 'include' });
+      return res.ok ? res.json() : null;
+    },
+    staleTime: 5 * 60 * 1000,
+  });
 
-  useEffect(() => {
-    async function detectTimeZone() {
-      try {
-        const detectResponse = await fetch('/api/timezones/detect');
-        if (detectResponse.ok) {
-          const { timezone, offset } = await detectResponse.json();
-          setTimeZone(timezone);
-          setTimeZoneOffset(offset);
-        } else {
-          // Fallback to browser timezone
-          const browserTZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
-          setTimeZone(browserTZ);
-          
-          // Calculate offset for display
-          const now = new Date();
-          const offsetMinutes = -now.getTimezoneOffset();
-          const hours = Math.abs(Math.floor(offsetMinutes / 60));
-          const minutes = Math.abs(offsetMinutes % 60);
-          const offsetStr = `${offsetMinutes >= 0 ? '+' : '-'}${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}`;
-          setTimeZoneOffset(`UTC${offsetStr}`);
-        }
-      } catch (error) {
-        console.error('Error detecting timezone:', error);
-        setError(error as Error);
-        
-        // Fallback to browser timezone
-        const browserTZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        setTimeZone(browserTZ);
-      } finally {
-        setIsLoading(false);
-      }
-    }
+  const stored = data?.timezone;
+  const timeZone = stored && isValidTimeZone(stored) ? stored : browserTimeZone();
 
-    detectTimeZone();
-  }, []);
-
-  return { timeZone, timeZoneOffset, isLoading, error };
+  return {
+    timeZone,
+    timeZoneOffset: currentOffsetLabel(timeZone),
+    isLoading,
+    error: (error as Error | null) ?? null,
+    /** True once the value is the stored one rather than the browser fallback. */
+    isStored: !!stored && isValidTimeZone(stored),
+  };
 }
 
 export function useTimeZones() {
   const [data, setData] = useState<TimeZone[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isError, setIsError] = useState(false);
-  const [userTimeZone, setUserTimeZone] = useState<string>('UTC');
+  // For a visitor who is not signed in, the only timezone we can know is the
+  // browser's.
+  const [userTimeZone] = useState<string>(browserTimeZone);
 
   useEffect(() => {
     async function fetchTimeZones() {
       try {
-        // Detect user's timezone
-        const detectResponse = await fetch('/api/timezones/detect');
-        if (detectResponse.ok) {
-          const { timezone } = await detectResponse.json();
-          setUserTimeZone(timezone);
-        }
-
         // Fetch all timezones
         const timezonesResponse = await fetch('/api/timezones');
         if (timezonesResponse.ok) {

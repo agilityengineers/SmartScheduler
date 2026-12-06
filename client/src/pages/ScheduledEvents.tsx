@@ -24,6 +24,7 @@ import { useCurrentTimeZone } from '@/hooks/useTimeZone';
 import { addDays, format, isAfter, isBefore, isEqual, parseISO, startOfDay, endOfDay } from 'date-fns';
 import { Calendar as CalendarIcon, Search, Filter, X, Plus, CalendarCheck, MapPin, Video, ClockAlert, History, List, CalendarDays } from 'lucide-react';
 import { DateRange } from 'react-day-picker';
+import { dayKey } from '@/lib/calendarRange';
 
 interface FilterOptions {
   teams: number[];
@@ -237,8 +238,10 @@ export default function ScheduledEvents() {
   const groupEventsByDate = (events: Event[]) => {
     const grouped: Record<string, Event[]> = {};
     
+    // Grouped by calendar day in the user's timezone, the same one the times
+    // on each row are shown in.
     events.forEach(event => {
-      const date = new Date(event.startTime).toDateString();
+      const date = dayKey(event.startTime, currentTimeZone);
       if (!grouped[date]) {
         grouped[date] = [];
       }
@@ -247,9 +250,7 @@ export default function ScheduledEvents() {
     
     return {
       grouped,
-      sortedDates: Object.keys(grouped).sort(
-        (a, b) => new Date(a).getTime() - new Date(b).getTime()
-      )
+      sortedDates: Object.keys(grouped).sort()
     };
   };
   
@@ -539,7 +540,7 @@ export default function ScheduledEvents() {
                       {upcomingSortedDates.map(date => (
                         <div key={date} className="space-y-2">
                           <h2 className="text-lg font-semibold text-neutral-700 pb-2 border-b border-neutral-200">
-                            {new Date(date).toLocaleDateString(undefined, { 
+                            {new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { 
                               weekday: 'long', 
                               month: 'long', 
                               day: 'numeric',
@@ -557,7 +558,7 @@ export default function ScheduledEvents() {
                                   <div>
                                     <h3 className="font-medium text-neutral-800">{event.title}</h3>
                                     <p className="text-sm text-neutral-600 mt-1">
-                                      {formatDateTimeRange(event.startTime, event.endTime, event.timezone || currentTimeZone)}
+                                      {formatDateTimeRange(event.startTime, event.endTime, currentTimeZone)}
                                     </p>
                                     {event.location && (
                                       <p className="text-sm text-neutral-600 mt-1 flex items-center">
@@ -600,7 +601,7 @@ export default function ScheduledEvents() {
                       {pendingSortedDates.map(date => (
                         <div key={date} className="space-y-2">
                           <h2 className="text-lg font-semibold text-neutral-700 pb-2 border-b border-neutral-200">
-                            {new Date(date).toLocaleDateString(undefined, { 
+                            {new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { 
                               weekday: 'long', 
                               month: 'long', 
                               day: 'numeric',
@@ -623,7 +624,7 @@ export default function ScheduledEvents() {
                                       </Badge>
                                     </div>
                                     <p className="text-sm text-neutral-600 mt-1">
-                                      {formatDateTimeRange(event.startTime, event.endTime, event.timezone || currentTimeZone)}
+                                      {formatDateTimeRange(event.startTime, event.endTime, currentTimeZone)}
                                     </p>
                                     {event.location && (
                                       <p className="text-sm text-neutral-600 mt-1 flex items-center">
@@ -666,7 +667,7 @@ export default function ScheduledEvents() {
                       {pastSortedDates.map(date => (
                         <div key={date} className="space-y-2">
                           <h2 className="text-lg font-semibold text-neutral-700 pb-2 border-b border-neutral-200">
-                            {new Date(date).toLocaleDateString(undefined, { 
+                            {new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { 
                               weekday: 'long', 
                               month: 'long', 
                               day: 'numeric',
@@ -684,7 +685,7 @@ export default function ScheduledEvents() {
                                   <div>
                                     <h3 className="font-medium text-neutral-600">{event.title}</h3>
                                     <p className="text-sm text-neutral-500 mt-1">
-                                      {formatDateTimeRange(event.startTime, event.endTime, event.timezone || currentTimeZone)}
+                                      {formatDateTimeRange(event.startTime, event.endTime, currentTimeZone)}
                                     </p>
                                     {event.location && (
                                       <p className="text-sm text-neutral-500 mt-1 flex items-center">

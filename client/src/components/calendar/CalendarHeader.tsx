@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { 
   Select, 
@@ -8,7 +7,7 @@ import {
   SelectValue 
 } from '@/components/ui/select';
 import { popularTimeZones } from '@/lib/timeZoneUtils';
-import { formatWeekRange, getCurrentWeekRange } from '@/lib/calendar-utils';
+import { formatVisibleLabel, shiftDate } from '@/lib/calendarRange';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
 interface CalendarHeaderProps {
@@ -28,32 +27,17 @@ export default function CalendarHeader({
   currentView = 'week',
   currentTimeZone = 'UTC',
 }: CalendarHeaderProps) {
-  const { start: weekStart, end: weekEnd } = getCurrentWeekRange(currentDate);
-  const formattedDateRange = formatWeekRange(weekStart, weekEnd);
+  // Label and navigation follow the calendar of the selected timezone, the
+  // same one the grid below is drawn in.
+  const formattedDateRange = formatVisibleLabel(currentDate, currentView, currentTimeZone);
 
-  const handlePrevious = () => {
-    const newDate = new Date(currentDate);
-    if (currentView === 'day') {
-      newDate.setDate(newDate.getDate() - 1);
-    } else if (currentView === 'week') {
-      newDate.setDate(newDate.getDate() - 7);
-    } else if (currentView === 'month') {
-      newDate.setMonth(newDate.getMonth() - 1);
-    }
-    onDateChange(newDate);
-  };
+  const handlePrevious = () => onDateChange(shiftDate(currentDate, currentView, -1, currentTimeZone));
+  const handleNext = () => onDateChange(shiftDate(currentDate, currentView, 1, currentTimeZone));
 
-  const handleNext = () => {
-    const newDate = new Date(currentDate);
-    if (currentView === 'day') {
-      newDate.setDate(newDate.getDate() + 1);
-    } else if (currentView === 'week') {
-      newDate.setDate(newDate.getDate() + 7);
-    } else if (currentView === 'month') {
-      newDate.setMonth(newDate.getMonth() + 1);
-    }
-    onDateChange(newDate);
-  };
+  // The user's stored timezone may not be one of the common ones listed.
+  const timeZoneOptions = popularTimeZones.some(tz => tz.id === currentTimeZone)
+    ? popularTimeZones
+    : [{ id: currentTimeZone, name: currentTimeZone, offset: '' }, ...popularTimeZones];
 
   const handleToday = () => {
     onDateChange(new Date());
@@ -68,7 +52,7 @@ export default function CalendarHeader({
         <Button variant="ghost" size="icon" onClick={handleNext}>
           <ChevronRight className="h-5 w-5" />
         </Button>
-        <h2 className="text-lg font-semibold text-neutral-700 ml-2">
+        <h2 className="text-lg font-semibold text-neutral-700 ml-2" data-testid="calendar-range-label">
           {formattedDateRange}
         </h2>
         <Button 
@@ -103,11 +87,11 @@ export default function CalendarHeader({
             value={currentTimeZone}
             onValueChange={onTimeZoneChange}
           >
-            <SelectTrigger className="w-[180px]">
+            <SelectTrigger className="w-[180px]" data-testid="calendar-timezone">
               <SelectValue placeholder="Time Zone" />
             </SelectTrigger>
             <SelectContent>
-              {popularTimeZones.map((tz) => (
+              {timeZoneOptions.map((tz) => (
                 <SelectItem key={tz.id} value={tz.id}>
                   {tz.name}
                 </SelectItem>

@@ -2,7 +2,30 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { Event, InsertEvent } from "@shared/schema";
 import { useToast } from "@/hooks/use-toast";
-import { addDays, startOfDay, endOfDay, format } from "date-fns";
+import { visibleRange } from "@/lib/calendarRange";
+
+/**
+ * The URL for a filtered event list. Exported so the filters are checked in
+ * one place: they used to be assembled and then never sent.
+ */
+export function eventsUrl(
+  startDate?: Date,
+  endDate?: Date,
+  calendarIntegrationId?: number,
+  calendarType?: string,
+  organizationId?: number,
+  teamId?: number
+): string {
+  const params = new URLSearchParams();
+  if (startDate) params.set('start', startDate.toISOString());
+  if (endDate) params.set('end', endDate.toISOString());
+  if (calendarIntegrationId) params.set('calendarIntegrationId', String(calendarIntegrationId));
+  if (calendarType) params.set('calendarType', calendarType);
+  if (organizationId) params.set('organizationId', String(organizationId));
+  if (teamId) params.set('teamId', String(teamId));
+  const query = params.toString();
+  return `/api/events${query ? `?${query}` : ''}`;
+}
 
 export function useEvents(
   startDate?: Date, 
@@ -12,35 +35,11 @@ export function useEvents(
   organizationId?: number,
   teamId?: number
 ) {
-  let queryString = '';
-  
-  if (startDate) {
-    queryString += `start=${startDate.toISOString()}`;
-  }
-  
-  if (endDate) {
-    queryString += `${queryString ? '&' : ''}end=${endDate.toISOString()}`;
-  }
-  
-  if (calendarIntegrationId) {
-    queryString += `${queryString ? '&' : ''}calendarIntegrationId=${calendarIntegrationId}`;
-  }
-  
-  if (calendarType) {
-    queryString += `${queryString ? '&' : ''}calendarType=${calendarType}`;
-  }
-  
-  if (organizationId) {
-    queryString += `${queryString ? '&' : ''}organizationId=${organizationId}`;
-  }
-  
-  if (teamId) {
-    queryString += `${queryString ? '&' : ''}teamId=${teamId}`;
-  }
-  
-  const url = `/api/events${queryString ? `?${queryString}` : ''}`;
-  
+  const url = eventsUrl(startDate, endDate, calendarIntegrationId, calendarType, organizationId, teamId);
+
   return useQuery<Event[]>({
+    // First element stays '/api/events' so invalidating that key still
+    // refreshes every filtered list.
     queryKey: [
       '/api/events', 
       startDate?.toISOString(), 
@@ -50,22 +49,37 @@ export function useEvents(
       organizationId,
       teamId
     ],
+    // The shared default fetches queryKey[0] alone, which dropped the date
+    // range and every other filter: each view received every event the user
+    // has. Fetch the URL that carries them.
+    queryFn: async () => {
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) {
+        let message = `${res.status}: ${res.statusText}`;
+        try {
+          const body = await res.json();
+          if (body?.message) message = body.message;
+        } catch {
+          // keep the status line
+        }
+        throw new Error(message);
+      }
+      return res.json();
+    },
   });
 }
 
+/** Events for the Sunday-to-Saturday week containing `date`, in `timeZone`. */
 export function useWeeklyEvents(
   date: Date = new Date(),
   calendarIntegrationId?: number,
   calendarType?: 'google' | 'outlook' | 'ical',
   organizationId?: number,
-  teamId?: number
+  teamId?: number,
+  timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 ) {
-  // Get the start of the current week (Sunday)
-  const currentDay = date.getDay(); // 0 = Sunday, 1 = Monday, ...
-  const startDate = startOfDay(addDays(date, -currentDay));
-  const endDate = endOfDay(addDays(startDate, 6));
-  
-  return useEvents(startDate, endDate, calendarIntegrationId, calendarType, organizationId, teamId);
+  const { start, end } = visibleRange(date, 'week', timeZone);
+  return useEvents(start, end, calendarIntegrationId, calendarType, organizationId, teamId);
 }
 
 export function useEvent(id: number | null) {

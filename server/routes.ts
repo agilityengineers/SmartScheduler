@@ -55,6 +55,7 @@ import { getUniqueUserPath, slugifyName, getCanonicalBookingUrl, resolveUserByPa
 import stripeRoutes from './routes/stripe';
 import stripeProductsManagerRoutes from './routes/stripeProductsManager';
 import bookingPathsRoutes from './routes/bookingPaths';
+import { isValidTimeZone, resolveUserTimeZone, setUserTimeZone } from './utils/userTimeZone';
 import { getBusyForUsers } from './utils/calendarBusyService';
 import { getLastSchemaReport, hasDrift, describeDrift } from './schemaGuard';
 import { calendarSyncService } from './utils/calendarSyncService';
@@ -2278,9 +2279,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: 'User not found' });
       }
       
-      // Return user without sensitive information
+      // Return user without sensitive information. The timezone is the one
+      // resolved value every screen uses (see utils/userTimeZone.ts), not the
+      // raw account column, which could disagree with Settings.
       const { password, ...userWithoutPassword } = user;
-      res.json(userWithoutPassword);
+      const timezone = resolveUserTimeZone(user, await storage.getSettings(user.id));
+      res.json({ ...userWithoutPassword, timezone });
     } catch (error) {
       console.error("[API /api/users/current] Error:", error);
       res.status(500).json({ message: 'Error fetching current user', error: (error as Error).message });
@@ -2579,6 +2583,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (existingEmail) {
           return res.status(400).json({ message: 'Email already in use' });
         }
+      }
+
+      // A timezone change goes through the one setter, so the account and
+      // its settings cannot drift apart.
+      if (updateData.timezone !== undefined) {
+        if (!isValidTimeZone(updateData.timezone)) {
+          return res.status(400).json({ message: 'Invalid timezone' });
+        }
+        await setUserTimeZone(userId, updateData.timezone);
       }
 
       // Update the user
@@ -4420,6 +4433,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         endDate = new Date(end);
       }
 
+      if ((startDate && isNaN(startDate.getTime())) || (endDate && isNaN(endDate.getTime()))) {
+        return res.status(400).json({ message: 'start and end must be valid dates' });
+      }
+
       if (organizationId && typeof organizationId === 'string') {
         orgId = parseInt(organizationId, 10);
       }
@@ -6220,13 +6237,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
         ...req.body,
         userId: req.userId
       });
+
+      if (updateData.preferredTimezone != null && !isValidTimeZone(updateData.preferredTimezone)) {
+        return res.status(400).json({ message: 'Invalid timezone' });
+      }
       
       let settings = await storage.getSettings(req.userId);
       
       if (!settings) {
         // Create settings if they don't exist
+        // A first settings row starts from the account's timezone, not the
+        // column default, so creating it cannot change the user's timezone.
+        const account = await storage.getUser(req.userId);
         settings = await storage.createSettings({
           ...updateData,
+          preferredTimezone: updateData.preferredTimezone ?? resolveUserTimeZone(account, null),
           userId: req.userId
         });
       } else {
@@ -6236,6 +6261,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       
       if (!settings) {
         return res.status(500).json({ message: 'Failed to update settings' });
+      }
+
+      // Keep the account's timezone identical to the one just chosen.
+      if (updateData.preferredTimezone != null) {
+        await setUserTimeZone(req.userId, updateData.preferredTimezone);
       }
       
       res.json(settings);
@@ -6263,13 +6293,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
       
+      if (updateData.preferredTimezone != null && !isValidTimeZone(updateData.preferredTimezone)) {
+        return res.status(400).json({ message: 'Invalid timezone' });
+      }
+
       // Get current settings
       let settings = await storage.getSettings(req.userId);
       
       if (!settings) {
         // Create settings if they don't exist
+        // A first settings row starts from the account's timezone, not the
+        // column default, so creating it cannot change the user's timezone.
+        const account = await storage.getUser(req.userId);
         settings = await storage.createSettings({
           ...updateData,
+          preferredTimezone: updateData.preferredTimezone ?? resolveUserTimeZone(account, null),
           userId: req.userId,
           timeBlocks: updateData.timeBlocks || [] // Initialize empty array if not provided
         });
@@ -6280,6 +6318,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       
       if (!settings) {
         return res.status(500).json({ message: 'Failed to update settings' });
+      }
+
+      // Keep the account's timezone identical to the one just chosen.
+      if (updateData.preferredTimezone != null) {
+        await setUserTimeZone(req.userId, updateData.preferredTimezone);
       }
       
       // Ensure timeBlocks is returned as an array

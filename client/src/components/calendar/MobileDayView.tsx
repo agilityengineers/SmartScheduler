@@ -1,9 +1,10 @@
 import { useState, useRef } from 'react';
 import { useSwipeable } from 'react-swipeable';
-import { format, addDays, subDays, isSameDay } from 'date-fns';
+import { formatInTimeZone } from 'date-fns-tz';
 import { Event } from '@shared/schema';
-import { useWeeklyEvents, getEventColor } from '@/hooks/useEvents';
-import { formatTime, HOURS_IN_DAY } from '@/lib/calendar-utils';
+import { useEvents, getEventColor } from '@/hooks/useEvents';
+import { HOURS_IN_DAY } from '@/lib/calendar-utils';
+import { dayKey, eventsInRange, formatClock, layoutEvents, shiftDate, visibleRange } from '@/lib/calendarRange';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
@@ -24,74 +25,39 @@ export default function MobileDayView({
   organizationId,
   teamId
 }: MobileDayViewProps) {
-  const { data: weeklyEvents = [], isLoading } = useWeeklyEvents(
-    currentDate,
+  // The one day on screen, as a calendar day in the chosen timezone.
+  const todayKey = dayKey(currentDate, timeZone);
+  const range = visibleRange(currentDate, 'day', timeZone);
+  const { data: fetchedEvents = [], isLoading } = useEvents(
+    range.start,
+    range.end,
     undefined,
     undefined,
     organizationId || undefined,
     teamId || undefined
   );
 
-  // Filter events for the current day
-  const dayEvents = weeklyEvents.filter(event => {
-    const eventDate = new Date(event.startTime);
-    return isSameDay(eventDate, currentDate);
-  });
+  // Only events that touch this day, clipped to it.
+  const daySegments = layoutEvents(eventsInRange(fetchedEvents, range), [todayKey], timeZone);
+  const dayEvents = daySegments.map(segment => segment.event);
 
   const [isPullToRefresh, setIsPullToRefresh] = useState(false);
   const [pullDistance, setPullDistance] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const handlePrevDay = () => onDateChange(shiftDate(currentDate, 'day', -1, timeZone));
+  const handleNextDay = () => onDateChange(shiftDate(currentDate, 'day', 1, timeZone));
+  const handleToday = () => onDateChange(new Date());
+
   // Swipe handlers for day navigation
   const handlers = useSwipeable({
-    onSwipedLeft: () => {
-      // Next day
-      const nextDay = addDays(currentDate, 1);
-      onDateChange(nextDay);
-    },
-    onSwipedRight: () => {
-      // Previous day
-      const prevDay = subDays(currentDate, 1);
-      onDateChange(prevDay);
-    },
+    onSwipedLeft: handleNextDay,
+    onSwipedRight: handlePrevDay,
     trackMouse: false,
     preventScrollOnSwipe: false,
   });
 
-  // Navigate to previous day
-  const handlePrevDay = () => {
-    const prevDay = subDays(currentDate, 1);
-    onDateChange(prevDay);
-  };
-
-  // Navigate to next day
-  const handleNextDay = () => {
-    const nextDay = addDays(currentDate, 1);
-    onDateChange(nextDay);
-  };
-
-  // Navigate to today
-  const handleToday = () => {
-    onDateChange(new Date());
-  };
-
-  // Position events in the day view
-  const positionEvent = (event: Event) => {
-    const startTime = new Date(event.startTime);
-    const endTime = new Date(event.endTime);
-    const colorClass = getEventColor(event.calendarType || 'default');
-
-    const top = startTime.getHours() * 60 + startTime.getMinutes();
-    const durationMinutes = (endTime.getTime() - startTime.getTime()) / (60 * 1000);
-
-    return {
-      top: top + 'px',
-      height: Math.max(durationMinutes, 30) + 'px', // Minimum 30px for touch target
-      ...colorClass
-    };
-  };
-
-  const isToday = isSameDay(currentDate, new Date());
+  const isToday = todayKey === dayKey(new Date(), timeZone);
 
   return (
     <div className="flex flex-col h-full">
@@ -109,10 +75,10 @@ export default function MobileDayView({
 
           <div className="flex-1 text-center">
             <div className="text-xs text-neutral-600 dark:text-slate-400 uppercase tracking-wide">
-              {format(currentDate, 'EEEE')}
+              {formatInTimeZone(currentDate, timeZone, 'EEEE')}
             </div>
             <div className="text-lg font-semibold text-neutral-900 dark:text-slate-100">
-              {format(currentDate, 'MMMM d, yyyy')}
+              {formatInTimeZone(currentDate, timeZone, 'MMMM d, yyyy')}
             </div>
           </div>
 
@@ -180,8 +146,13 @@ export default function MobileDayView({
 
           {/* Events overlay */}
           <div className="absolute top-0 left-16 right-0 bottom-0 pointer-events-none">
-            {!isLoading && dayEvents.map((event) => {
-              const style = positionEvent(event);
+            {!isLoading && daySegments.map((segment) => {
+              const { event } = segment;
+              const style = {
+                top: `${segment.startMinutes}px`,
+                height: `${Math.max(segment.durationMinutes, 30)}px`, // Minimum 30px for touch target
+                ...getEventColor(event.calendarType || 'default'),
+              };
               return (
                 <div
                   key={event.id}
@@ -196,15 +167,7 @@ export default function MobileDayView({
                   <div className="p-2 h-full overflow-hidden flex flex-col">
                     <div className="font-medium text-sm line-clamp-2">{event.title}</div>
                     <div className="text-xs mt-1 opacity-90">
-                      {formatTime(
-                        new Date(event.startTime).getHours(),
-                        new Date(event.startTime).getMinutes()
-                      )}{' '}
-                      -{' '}
-                      {formatTime(
-                        new Date(event.endTime).getHours(),
-                        new Date(event.endTime).getMinutes()
-                      )}
+                      {formatClock(event.startTime, timeZone)} - {formatClock(event.endTime, timeZone)}
                     </div>
                     {event.location && (
                       <div className="text-xs mt-1 opacity-75 truncate">
@@ -233,7 +196,7 @@ export default function MobileDayView({
                   No events scheduled
                 </div>
                 <div className="text-xs text-neutral-500 dark:text-slate-500 mt-1">
-                  {isToday ? 'for today' : `for ${format(currentDate, 'MMM d')}`}
+                  {isToday ? 'for today' : `for ${formatInTimeZone(currentDate, timeZone, 'MMM d')}`}
                 </div>
               </div>
             </div>

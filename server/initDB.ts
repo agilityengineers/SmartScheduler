@@ -8,6 +8,7 @@ import {
 } from '@shared/schema';
 import bcrypt from 'bcrypt';
 import { enforceSchema } from './schemaGuard';
+import { reconcileUserTimeZones } from './utils/userTimeZone';
 
 // Password hashing function using bcrypt
 async function hash(password: string): Promise<string> {
@@ -37,6 +38,13 @@ export async function initializeDatabase(): Promise<void> {
     // its ALTER lived in createTables(), which only runs on an empty database.
     // See server/schemaGuard.ts.
     await enforceSchema(pool);
+
+    // A user's timezone is stored on the account and in their settings. Bring
+    // accounts that drifted from their settings back in line (idempotent).
+    const realigned = await reconcileUserTimeZones(pool);
+    if (realigned > 0) {
+      console.log(`🕒 Aligned the account timezone with Settings for ${realigned} user(s)`);
+    }
 
     // Ensure performance indexes exist on every boot (idempotent). These are the
     // production apply path for the hot-table indexes: the Replit deploy runs

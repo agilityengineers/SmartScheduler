@@ -1,12 +1,16 @@
-import { useState, useEffect } from 'react';
-import { useWeeklyEvents, useEvents, getEventColor } from '@/hooks/useEvents';
-import { formatTime, SHORT_DAYS, HOURS_IN_DAY, formatDate } from '@/lib/calendar-utils';
+import { useMemo } from 'react';
+import { useEvents, getEventColor } from '@/hooks/useEvents';
+import { SHORT_DAYS, HOURS_IN_DAY } from '@/lib/calendar-utils';
 import { Event } from '@shared/schema';
-import { useTimeZones } from '@/hooks/useTimeZone';
-import { format, addDays, startOfWeek, endOfWeek, startOfMonth, endOfMonth, getDate, getMonth, getYear, isSameDay, isSameMonth } from 'date-fns';
+import { format, getDate, isSameMonth } from 'date-fns';
+import { formatInTimeZone } from 'date-fns-tz';
 import { Calendar as DatePickerCalendar } from '@/components/ui/calendar';
 import { useIsMobile } from '@/hooks/use-mobile';
 import MobileDayView from './MobileDayView';
+import {
+  dayKey, eventsByDay, eventsInRange, formatClock, layoutEvents, startOfDayKey,
+  visibleDayKeys, visibleRange, type EventSegment,
+} from '@/lib/calendarRange';
 
 interface CalendarProps {
   currentDate: Date;
@@ -20,95 +24,86 @@ interface CalendarProps {
 
 export default function Calendar({ currentDate, timeZone, onEventClick, onDateChange, currentView = 'week', organizationId, teamId }: CalendarProps) {
   const isMobile = useIsMobile();
-  // We'll use different data fetching strategies based on the view
-  const { data: weeklyEvents = [], isLoading: isWeeklyLoading } = useWeeklyEvents(
-    currentDate, 
-    undefined, 
-    undefined, 
-    organizationId || undefined, 
+
+  // The days on screen, as calendar days in the chosen timezone. The same
+  // range drives the request and the drawing, so a week can only ever show
+  // that week's events.
+  const dayKeys = useMemo(
+    () => visibleDayKeys(currentDate, currentView, timeZone),
+    [currentDate, currentView, timeZone]
+  );
+  const range = useMemo(
+    () => visibleRange(currentDate, currentView, timeZone),
+    [currentDate, currentView, timeZone]
+  );
+
+  const { data: fetchedEvents = [], isLoading } = useEvents(
+    range.start,
+    range.end,
+    undefined,
+    undefined,
+    organizationId || undefined,
     teamId || undefined
   );
 
-  // For month view, we need to fetch a larger date range
-  const startOfMonthDate = startOfMonth(currentDate);
-  const endOfMonthDate = endOfMonth(currentDate);
-  const { data: monthlyEvents = [], isLoading: isMonthlyLoading } = useEvents(
-    startOfMonthDate, 
-    endOfMonthDate, 
-    undefined, 
-    undefined, 
-    organizationId || undefined, 
-    teamId || undefined
-  );
+  // Filter again here: whatever the server returns, nothing outside the
+  // visible range is ever drawn.
+  const events = useMemo(() => eventsInRange(fetchedEvents, range), [fetchedEvents, range]);
+  const segments = useMemo(() => layoutEvents(events, dayKeys, timeZone), [events, dayKeys, timeZone]);
+  const eventsByDate = useMemo(() => eventsByDay(events, dayKeys, timeZone), [events, dayKeys, timeZone]);
 
-  // For day view, we'll filter from weekly data for the specific day
-  const dayEvents = weeklyEvents.filter(event => {
-    const eventDate = new Date(event.startTime);
-    return isSameDay(eventDate, currentDate);
-  });
+  const todayKey = dayKey(new Date(), timeZone);
+  const noonOf = (key: string) => new Date(startOfDayKey(key, timeZone).getTime() + 12 * 60 * 60 * 1000);
 
-  const [weekStart, setWeekStart] = useState(startOfWeek(currentDate));
+  const weekDays = dayKeys.map((key, index) => ({
+    key,
+    name: SHORT_DAYS[index % 7],
+    date: Number(key.slice(8)),
+    isToday: key === todayKey,
+  }));
 
-  useEffect(() => {
-    setWeekStart(startOfWeek(currentDate));
-  }, [currentDate]);
+  // One event block. `columns` is the number of day columns in the grid.
+  const renderSegment = (segment: EventSegment<Event>, columns: 1 | 7) => {
+    const { event } = segment;
+    const color = getEventColor(event.calendarType || 'default');
+    const left = columns === 1
+      ? 'calc(80px + 5px)'
+      : `calc(80px + (100% - 80px) * ${segment.dayIndex} / 7 + 5px)`;
+    const width = columns === 1
+      ? 'calc(100% - 80px - 10px)'
+      : 'calc((100% - 80px) / 7 - 10px)';
 
-  // Generate days of the week based on the current date
-  const weekDays = Array.from({ length: 7 }, (_, i) => {
-    const day = addDays(weekStart, i);
-    return {
-      name: SHORT_DAYS[day.getDay()],
-      date: day.getDate(),
-      fullDate: day,
-      isToday: format(day, 'yyyy-MM-dd') === format(new Date(), 'yyyy-MM-dd')
-    };
-  });
-
-  // Position events in the calendar
-  const positionEvent = (event: Event, view = 'week') => {
-    const startTime = new Date(event.startTime);
-    const endTime = new Date(event.endTime);
-
-    // Get the color based on calendar type
-    const colorClass = getEventColor(event.calendarType || 'default');
-
-    if (view === 'day') {
-      // Single day view - events span the full width
-      const top = startTime.getHours() * 60 + startTime.getMinutes();
-      const durationMinutes = (endTime.getTime() - startTime.getTime()) / (60 * 1000);
-
-      return {
-        top: top + 'px',
-        left: 'calc(12.5% + 5px)',
-        width: 'calc(87.5% - 10px)',
-        height: durationMinutes + 'px',
-        ...colorClass
-      };
-    } else {
-      // Week view - events are positioned by day
-      const dayIndex = startTime.getDay();
-      const top = startTime.getHours() * 60 + startTime.getMinutes();
-      const durationMinutes = (endTime.getTime() - startTime.getTime()) / (60 * 1000);
-
-      return {
-        top: top + 'px',
-        left: `calc(${(dayIndex + 1) * 12.5}% + 5px)`,
-        width: 'calc(12.5% - 10px)',
-        height: durationMinutes + 'px',
-        ...colorClass
-      };
-    }
+    return (
+      <div
+        key={`${event.id}-${segment.dayKey}`}
+        onClick={() => onEventClick(event)}
+        data-testid="calendar-event"
+        data-day={segment.dayKey}
+        className={`calendar-event ${color.bg} ${color.text} ${color.border} cursor-pointer`}
+        style={{
+          position: 'absolute',
+          // 60px header row, then one pixel per minute
+          top: `${60 + segment.startMinutes}px`,
+          left,
+          width,
+          height: `${Math.max(segment.durationMinutes, 15)}px`,
+          borderRadius: '4px',
+          padding: '4px 8px',
+          fontSize: '12px',
+          overflow: 'hidden',
+          zIndex: 10
+        }}
+      >
+        <div className="font-medium">{event.title}</div>
+        <div className="text-xs">
+          {formatClock(event.startTime, timeZone)} - {formatClock(event.endTime, timeZone)}
+        </div>
+        <div className="absolute inset-0 bg-primary/5 opacity-0 hover:opacity-100 transition-opacity cursor-pointer flex items-center justify-center">
+          <span className="text-sm text-primary font-medium">Click to view details</span>
+        </div>
+      </div>
+    );
   };
-
-  // Month view helper - group events by date
-  const eventsByDate = monthlyEvents.reduce<Record<string, Event[]>>((acc, event) => {
-    const dateStr = format(new Date(event.startTime), 'yyyy-MM-dd');
-    if (!acc[dateStr]) {
-      acc[dateStr] = [];
-    }
-    acc[dateStr].push(event);
-    return acc;
-  }, {});
 
   // Day view - shows events for the selected day
   const renderDayView = () => {
@@ -138,11 +133,11 @@ export default function Calendar({ currentDate, timeZone, onEventClick, onDateCh
           <div 
             className="h-[60px] border-b border-neutral-300 flex flex-col justify-center items-center text-sm font-medium"
           >
-            <div className="text-neutral-600">{format(currentDate, 'EEEE')}</div>
+            <div className="text-neutral-600">{formatInTimeZone(noonOf(dayKeys[0]), timeZone, 'EEEE')}</div>
             <div 
               className="text-xl font-semibold text-primary bg-blue-50 w-8 h-8 rounded-full flex items-center justify-center"
             >
-              {format(currentDate, 'd')}
+              {Number(dayKeys[0].slice(8))}
             </div>
           </div>
 
@@ -156,37 +151,7 @@ export default function Calendar({ currentDate, timeZone, onEventClick, onDateCh
           ))}
 
           {/* Events */}
-          {!isWeeklyLoading && dayEvents.map((event) => {
-            const style = positionEvent(event, 'day');
-            return (
-              <div
-                key={event.id}
-                onClick={() => onEventClick(event)}
-                className={`calendar-event ${style.bg} ${style.text} ${style.border} cursor-pointer`}
-                style={{
-                  position: 'absolute',
-                  top: style.top,
-                  left: style.left,
-                  width: style.width,
-                  height: style.height,
-                  borderRadius: '4px',
-                  padding: '4px 8px',
-                  fontSize: '12px',
-                  overflow: 'hidden',
-                  zIndex: 10
-                }}
-              >
-                <div className="font-medium">{event.title}</div>
-                <div className="text-xs">
-                  {formatTime(new Date(event.startTime).getHours(), new Date(event.startTime).getMinutes())} - 
-                  {formatTime(new Date(event.endTime).getHours(), new Date(event.endTime).getMinutes())}
-                </div>
-                <div className="absolute inset-0 bg-primary/5 opacity-0 hover:opacity-100 transition-opacity cursor-pointer flex items-center justify-center">
-                  <span className="text-sm text-primary font-medium">Click to view details</span>
-                </div>
-              </div>
-            );
-          })}
+          {!isLoading && segments.map(segment => renderSegment(segment, 1))}
         </div>
       </div>
     );
@@ -219,7 +184,9 @@ export default function Calendar({ currentDate, timeZone, onEventClick, onDateCh
           {/* Days Header */}
           {weekDays.map((day, index) => (
             <div 
-              key={index} 
+              key={day.key} 
+              data-testid="calendar-day-header"
+              data-day={day.key}
               className="h-[60px] border-b border-neutral-300 flex flex-col justify-center items-center text-sm font-medium"
             >
               <div className="text-neutral-600">{day.name}</div>
@@ -247,37 +214,7 @@ export default function Calendar({ currentDate, timeZone, onEventClick, onDateCh
           ))}
 
           {/* Events */}
-          {!isWeeklyLoading && weeklyEvents.map((event) => {
-            const style = positionEvent(event);
-            return (
-              <div
-                key={event.id}
-                onClick={() => onEventClick(event)}
-                className={`calendar-event ${style.bg} ${style.text} ${style.border} cursor-pointer`}
-                style={{
-                  position: 'absolute',
-                  top: style.top,
-                  left: style.left,
-                  width: style.width,
-                  height: style.height,
-                  borderRadius: '4px',
-                  padding: '4px 8px',
-                  fontSize: '12px',
-                  overflow: 'hidden',
-                  zIndex: 10
-                }}
-              >
-                <div className="font-medium">{event.title}</div>
-                <div className="text-xs">
-                  {formatTime(new Date(event.startTime).getHours(), new Date(event.startTime).getMinutes())} - 
-                  {formatTime(new Date(event.endTime).getHours(), new Date(event.endTime).getMinutes())}
-                </div>
-                <div className="absolute inset-0 bg-primary/5 opacity-0 hover:opacity-100 transition-opacity cursor-pointer flex items-center justify-center">
-                  <span className="text-sm text-primary font-medium">Click to view details</span>
-                </div>
-              </div>
-            );
-          })}
+          {!isLoading && segments.map(segment => renderSegment(segment, 7))}
         </div>
       </div>
     );
@@ -285,13 +222,19 @@ export default function Calendar({ currentDate, timeZone, onEventClick, onDateCh
 
   // Month view - shows a calendar with events
   const renderMonthView = () => {
+    // react-day-picker works in the browser's own clock, so hand it a local
+    // date that names the same calendar day as the one selected in `timeZone`.
+    const selectedKey = dayKey(currentDate, timeZone);
+    const [year, month, day] = selectedKey.split('-').map(Number);
+    const monthAnchor = new Date(year, month - 1, day);
+
     return (
       <div className="flex-1 overflow-auto p-4">
         <div className="bg-white rounded-lg shadow-sm">
           <DatePickerCalendar
             mode="single"
-            selected={currentDate}
-            month={currentDate}
+            selected={monthAnchor}
+            month={monthAnchor}
             showOutsideDays={true}
             classNames={{
               day: "h-14 w-full p-0 font-normal aria-selected:opacity-100 rounded-none relative"
@@ -301,8 +244,8 @@ export default function Calendar({ currentDate, timeZone, onEventClick, onDateCh
                 const date = props.date;
                 const dateStr = format(date, 'yyyy-MM-dd');
                 const dayEvents = eventsByDate[dateStr] || [];
-                const isActive = props.selected || isSameDay(date, currentDate);
-                const isCurrentMonth = isSameMonth(date, currentDate);
+                const isActive = dateStr === selectedKey;
+                const isCurrentMonth = isSameMonth(date, monthAnchor);
 
                 return (
                   <div 
