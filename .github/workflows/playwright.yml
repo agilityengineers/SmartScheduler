@@ -66,6 +66,15 @@ jobs:
       - name: Push database schema
         run: npm run db:push
 
+      # Fast server-side checks that need no browser.
+      - name: Server checks (in-memory)
+        run: npm run test:server
+
+      - name: Server checks (Postgres)
+        run: npm run test:server:db
+        env:
+          DATABASE_URL: postgresql://testuser:testpassword@localhost:5432/smartscheduler_test
+
       # playwright.config.ts starts the app via its webServer setting.
       - name: Run Playwright tests
         run: npm test

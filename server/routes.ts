@@ -55,6 +55,7 @@ import { getUniqueUserPath, slugifyName, getCanonicalBookingUrl, resolveUserByPa
 import stripeRoutes from './routes/stripe';
 import stripeProductsManagerRoutes from './routes/stripeProductsManager';
 import bookingPathsRoutes from './routes/bookingPaths';
+import { getLastSchemaReport, hasDrift, describeDrift } from './schemaGuard';
 import adminBookingLinksRoutes from './routes/adminBookingLinks';
 import smartSchedulerWebhookRoutes from './routes/smartSchedulerWebhook';
 import zoomWebhookRoutes from './routes/zoomWebhook';
@@ -311,6 +312,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
       healthy: !!(process.env.NODE_ENV === 'production' ? process.env.DATABASE_URL : true),
       message: process.env.NODE_ENV === 'production' ? 'PostgreSQL session store' : 'Memory session store'
     };
+
+    // Database schema in step with the application (see server/schemaGuard.ts).
+    // Only meaningful when the guard ran, i.e. against Postgres.
+    const schemaReport = getLastSchemaReport();
+    if (schemaReport) {
+      const behind = hasDrift(schemaReport.drift);
+      checks.schema = {
+        healthy: !behind,
+        message: behind ? describeDrift(schemaReport.drift) : 'In step with the application'
+      };
+    }
 
     // Overall health status
     const allHealthy = Object.values(checks).every(check => check.healthy);

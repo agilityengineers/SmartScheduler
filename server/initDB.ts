@@ -7,6 +7,7 @@ import {
   settings
 } from '@shared/schema';
 import bcrypt from 'bcrypt';
+import { enforceSchema } from './schemaGuard';
 
 // Password hashing function using bcrypt
 async function hash(password: string): Promise<string> {
@@ -28,6 +29,14 @@ export async function initializeDatabase(): Promise<void> {
       console.log('✅ Database tables already exist');
       await ensureNewTablesExist();
     }
+
+    // Bring the database in step with shared/schema.ts on EVERY boot, and stop
+    // the boot (in production) if it cannot be. Nothing else applies schema
+    // changes to production: the deploy runs `node dist/index.js` with no
+    // migration step, and bookings.external_id was missed precisely because
+    // its ALTER lived in createTables(), which only runs on an empty database.
+    // See server/schemaGuard.ts.
+    await enforceSchema(pool);
 
     // Ensure performance indexes exist on every boot (idempotent). These are the
     // production apply path for the hot-table indexes: the Replit deploy runs
@@ -312,10 +321,6 @@ async function createTables(): Promise<void> {
         managed_template_id INTEGER,
         locked_fields JSONB DEFAULT '[]'
       );
-
-      -- Attribution reference carried in from whoever linked the client here
-      -- (?external_id= / ?utm_content=). Echoed back on the booking webhook.
-      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS external_id TEXT;
 
       -- Add missing columns to booking_links for existing databases
       ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS meeting_type TEXT DEFAULT 'in-person';
