@@ -9,6 +9,7 @@ import {
 import bcrypt from 'bcrypt';
 import { enforceSchema } from './schemaGuard';
 import { reconcileUserTimeZones } from './utils/userTimeZone';
+import { cleanupOrphanedBookingLinks } from './utils/accountCleanup';
 
 // Password hashing function using bcrypt
 async function hash(password: string): Promise<string> {
@@ -55,6 +56,16 @@ export async function initializeDatabase(): Promise<void> {
     // Booking-link slugs are unique per owner, not platform-wide. Idempotent
     // swap for databases created when the column carried a global UNIQUE.
     await scopeBookingLinkSlugToOwner();
+
+    // Booking links left behind by accounts that were deleted before deletion
+    // cleaned up after itself (idempotent).
+    const orphans = await cleanupOrphanedBookingLinks(pool);
+    for (const link of orphans.deleted) {
+      console.log(`🧹 Removed orphaned booking link ${link.id} (/${link.slug}); its owner, account ${link.formerOwner}, no longer exists`);
+    }
+    for (const link of orphans.reassigned) {
+      console.log(`🧹 Team booking link ${link.id} (/${link.slug}) passed from deleted account ${link.formerOwner} to ${link.newOwner}`);
+    }
 
     // Initialize default data if needed
     await initDefaultData();

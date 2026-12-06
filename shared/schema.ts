@@ -60,6 +60,11 @@ export const users = pgTable("users", {
   hasFreeAccess: boolean("has_free_access").default(false), // For users with admin-granted free access
   trialEndsAt: timestamp("trial_ends_at"), // When the user's trial ends
   forcePasswordChange: boolean("force_password_change").default(false), // Force user to change password on next login
+  // Set when an account may no longer sign in (by password, session or
+  // auto-login link). The row and everything it owns are kept, so this is
+  // reversible; see server/utils/accountAccess.ts.
+  disabledAt: timestamp("disabled_at"),
+  disabledReason: text("disabled_reason"),
 });
 
 export const insertUserSchema = createInsertSchema(users).pick({

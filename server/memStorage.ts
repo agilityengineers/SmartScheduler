@@ -231,7 +231,9 @@ export class MemStorage implements IStorage {
       stripeCustomerId: insertUser.stripeCustomerId ?? null,
       hasFreeAccess: insertUser.hasFreeAccess ?? false,
       trialEndsAt: insertUser.trialEndsAt ?? null,
-      forcePasswordChange: insertUser.forcePasswordChange ?? false
+      forcePasswordChange: insertUser.forcePasswordChange ?? false,
+      disabledAt: null,
+      disabledReason: null
     };
     
     this.users.set(id, user);
@@ -263,7 +265,50 @@ export class MemStorage implements IStorage {
     );
   }
   
+  /**
+   * Deletes the account together with what it owns, mirroring
+   * utils/accountCleanup.ts (the Postgres path): personal booking links and
+   * the account's credentials and private configuration go with it; a team
+   * booking link passes to another member of the team.
+   */
   async deleteUser(id: number): Promise<boolean> {
+    if (!this.users.has(id)) return false;
+
+    for (const link of Array.from(this.bookingLinks.values())) {
+      if (Array.isArray(link.teamMemberIds) && (link.teamMemberIds as number[]).includes(id)) {
+        link.teamMemberIds = (link.teamMemberIds as number[]).filter(memberId => memberId !== id);
+      }
+      if (link.userId !== id) continue;
+
+      const heir = link.isTeamBooking && link.teamId != null
+        ? Array.from(this.users.values())
+            .filter(u => u.teamId === link.teamId && u.id !== id && !u.disabledAt)
+            .filter(u => !Array.from(this.bookingLinks.values()).some(o => o.userId === u.id && o.slug === link.slug))
+            .sort((a, b) =>
+              Number(b.role === 'team_manager') - Number(a.role === 'team_manager') ||
+              Number(b.role === 'company_admin') - Number(a.role === 'company_admin') ||
+              a.id - b.id)[0]
+        : undefined;
+
+      if (heir) link.userId = heir.id;
+      else this.bookingLinks.delete(link.id);
+    }
+
+    const ownedBy = <T extends { userId: number | null }>(map: Map<number, T>) => {
+      for (const [key, row] of Array.from(map.entries())) {
+        if (row.userId === id) map.delete(key);
+      }
+    };
+    ownedBy(this.autoLoginTokensMap);
+    ownedBy(this.calendarIntegrations);
+    ownedBy(this.webhookIntegrations);
+    ownedBy(this.slackIntegrationsMap);
+    ownedBy(this.settings);
+    ownedBy(this.availabilitySchedules);
+    ownedBy(this.dateOverrides);
+    ownedBy(this.outOfOfficeMap);
+    ownedBy(this.events);
+
     return this.users.delete(id);
   }
   

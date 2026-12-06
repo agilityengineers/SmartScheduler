@@ -1,5 +1,30 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
 
+/**
+ * An API failure. `requestId` is the id the server logged the real cause
+ * under; quote it when reporting a problem.
+ */
+export class ApiError extends Error {
+  status: number;
+  requestId?: string;
+
+  constructor(message: string, status: number, requestId?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.requestId = requestId;
+  }
+}
+
+/** Builds the error for a failed response body (exported for checks). */
+export function apiErrorFrom(status: number, json: { message?: unknown; requestId?: unknown }): ApiError {
+  const requestId = typeof json.requestId === 'string' ? json.requestId : undefined;
+  const base = typeof json.message === 'string' && json.message ? json.message : `Request failed (${status})`;
+  // Server errors carry a reference the user can pass on to support.
+  const message = requestId && status >= 500 ? `${base} (Reference: ${requestId.slice(0, 8)})` : base;
+  return new ApiError(message, status, requestId);
+}
+
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
     const text = (await res.text()) || res.statusText;
@@ -7,7 +32,7 @@ async function throwIfResNotOk(res: Response) {
     try {
       const json = JSON.parse(text);
       if (json.message) {
-        throw new Error(json.message);
+        throw apiErrorFrom(res.status, json);
       }
     } catch (e) {
       // If parsing fails or no message, fall through

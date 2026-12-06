@@ -56,10 +56,12 @@ import stripeRoutes from './routes/stripe';
 import stripeProductsManagerRoutes from './routes/stripeProductsManager';
 import bookingPathsRoutes from './routes/bookingPaths';
 import { isValidTimeZone, resolveUserTimeZone, setUserTimeZone } from './utils/userTimeZone';
+import { isAccountDisabled, ACCOUNT_DISABLED_MESSAGE } from './utils/accountAccess';
 import { getBusyForUsers } from './utils/calendarBusyService';
 import { getLastSchemaReport, hasDrift, describeDrift } from './schemaGuard';
 import { calendarSyncService } from './utils/calendarSyncService';
 import adminBookingLinksRoutes from './routes/adminBookingLinks';
+import accountAccessRoutes from './routes/accountAccess';
 import smartSchedulerWebhookRoutes from './routes/smartSchedulerWebhook';
 import zoomWebhookRoutes from './routes/zoomWebhook';
 import unsubscribeRoutes from './routes/unsubscribe';
@@ -131,6 +133,16 @@ const authMiddleware = async (req: Request, res: Response, next: NextFunction) =
         }
       });
       return res.status(401).json({ message: 'Unauthorized: User not found' });
+    }
+
+    // A disabled account's existing sessions end here.
+    if (isAccountDisabled(user)) {
+      req.session.destroy((err) => {
+        if (err) {
+          console.error('[authMiddleware] Error destroying session:', err);
+        }
+      });
+      return res.status(401).json({ message: ACCOUNT_DISABLED_MESSAGE, code: 'account_disabled' });
     }
     
     console.log(`[authMiddleware] User found: ${user.username}, Role: ${user.role}, Organization: ${user.organizationId}, Team: ${user.teamId}`);
@@ -1537,6 +1549,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!passwordMatch) {
         console.log(`[API /api/login] Login failed: Password mismatch`);
         return res.status(401).json({ message: 'Invalid username or password' });
+      }
+
+      // Checked after the password, so only someone who knows it learns the
+      // account exists and is disabled.
+      if (isAccountDisabled(user)) {
+        console.log(`[API /api/login] Login refused: account ${user.id} is disabled`);
+        return res.status(403).json({ message: ACCOUNT_DISABLED_MESSAGE, code: 'account_disabled' });
       }
       
       // Check if email is verified
@@ -8434,6 +8453,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // User invitation routes
   app.use('/api/invitations', invitationsRoutes.public);  // Public: validate + accept invite (no auth)
   app.use('/api/admin/invitations', authMiddleware, adminOnly, invitationsRoutes.admin);  // Admin: invite management
+  app.use('/api/admin/accounts', authMiddleware, adminOnly, accountAccessRoutes);  // Admin: disable/enable sign-in, seed account audit
   app.use('/api/admin/booking-links', authMiddleware, adminOnly, adminBookingLinksRoutes);  // Admin: find and release slugs across accounts
 
   // ====== Email Template Management Routes ======

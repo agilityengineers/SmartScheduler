@@ -8,6 +8,9 @@ import compression from "compression";
 import cors from "cors";
 import { suppressVerboseLogging } from "./utils/logger";
 import { registerRoutes } from "./routes";
+import { requestIdAndSafeErrors, finalErrorHandler } from "./middleware/errorResponses";
+import { enforceSeedAccountPolicy } from "./utils/accountAccess";
+import { autoLoginService } from "./utils/autoLoginService";
 import { setupVite, serveStatic, log } from "./vite";
 import { checkDatabaseConnection } from "./db";
 import { initializeDatabase } from "./initDB";
@@ -91,6 +94,10 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Give every request an id and keep internal error text out of 5xx bodies.
+// Registered before anything that can answer a request.
+app.use(requestIdAndSafeErrors);
 
 // Gzip responses (SPA bundle and API JSON) to cut bandwidth and latency.
 app.use(compression());
@@ -283,6 +290,23 @@ app.use((req, res, next) => {
 (async () => {
   // Do not accept requests until required storage is ready.
   await initializeStorage();
+  // Demo logins must not be usable on a live system.
+  await enforceSeedAccountPolicy();
+  // Login links created before links had a maximum lifetime.
+  try {
+    const links = await autoLoginService.enforcePolicy();
+    if (links.revoked.length > 0) {
+      console.warn(`🔒 Revoked never-used auto-login link(s) that had no expiry: ${links.revoked.join(', ')}`);
+    }
+    if (links.needsReview.length > 0) {
+      console.warn(
+        `⚠️ Auto-login link(s) ${links.needsReview.join(', ')} have no expiry and are in use. ` +
+        'They were left working; revoke them or set an expiry in Admin > Login Links.'
+      );
+    }
+  } catch (err) {
+    console.error('❌ Could not apply the auto-login link policy:', err);
+  }
   // Initialize email templates
   try {
     await emailTemplateManager.initializeTemplates();
@@ -302,30 +326,9 @@ app.use((req, res, next) => {
     serveStatic(app);
   }
 
-  // Global error handling middleware
-  app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
-    const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
-    // Log error details
-    console.error(`[ERROR] ${req.method} ${req.path}`);
-    console.error(`Status: ${status}, Message: ${message}`);
-    if (process.env.NODE_ENV !== 'production') {
-      console.error('Stack trace:', err.stack);
-    }
-
-    // Send error response
-    res.status(status).json({
-      error: {
-        message,
-        status,
-        ...(process.env.NODE_ENV !== 'production' && {
-          stack: err.stack,
-          details: err.details || undefined
-        })
-      }
-    });
-  });
+  // Global error handling middleware: details to the log, a generic message
+  // and a request id to the client (see middleware/errorResponses.ts).
+  app.use(finalErrorHandler);
 
   // Handle 404 - Route not found
   app.use((req: Request, res: Response) => {

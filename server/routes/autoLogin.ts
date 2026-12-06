@@ -1,8 +1,11 @@
 import { Router, Request, Response } from 'express';
 import { storage } from '../storage';
-import { autoLoginService, ExpirationOption } from '../utils/autoLoginService';
+import {
+  autoLoginService, ExpirationOption, EXPIRATION_OPTIONS, maxLifetimeDays, reviewStatus,
+} from '../utils/autoLoginService';
 import { logAuditEvent } from './auditLog';
 import { getBaseUrlForDomain } from '../utils/domainConfig';
+import { isAccountDisabled } from '../utils/accountAccess';
 
 /**
  * Rate limiter for the public auto-login endpoint.
@@ -63,15 +66,19 @@ adminRouter.post('/', async (req: Request, res: Response) => {
     }
 
     // Validate expiresIn
-    const validExpirations: (string | null)[] = ['15m', '1h', '24h', null];
-    if (!validExpirations.includes(expiresIn)) {
-      return res.status(400).json({ message: 'expiresIn must be one of: "15m", "1h", "24h", or null for indefinite' });
+    if (!EXPIRATION_OPTIONS.includes(expiresIn)) {
+      return res.status(400).json({
+        message: `expiresIn must be one of: "15m", "1h", "24h", "7d", "30d", or null for the maximum (${maxLifetimeDays()} days)`
+      });
     }
 
     // Verify target user exists
     const targetUser = await storage.getUser(userId);
     if (!targetUser) {
       return res.status(404).json({ message: 'Target user not found' });
+    }
+    if (isAccountDisabled(targetUser)) {
+      return res.status(400).json({ message: 'This account is disabled; enable it before creating a login link' });
     }
 
     const { token, autoLoginToken } = await autoLoginService.generateToken(
@@ -136,6 +143,9 @@ adminRouter.get('/', async (req: Request, res: Response) => {
           label: t.label,
           // Flag if expired (but not revoked)
           isExpired: t.expiresAt !== null && new Date(t.expiresAt) < new Date(),
+          // No expiry and in use: predates the lifetime policy and is waiting
+          // for an admin to revoke it or give it an expiry.
+          needsReview: reviewStatus(t) === 'in_use',
         };
       })
     );
@@ -219,6 +229,41 @@ adminRouter.delete('/:id', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * POST /:id/expire - Give a link with no expiry the maximum lifetime from now
+ */
+adminRouter.post('/:id/expire', async (req: Request, res: Response) => {
+  try {
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) {
+      return res.status(400).json({ message: 'Invalid token ID' });
+    }
+
+    const token = await storage.getAutoLoginToken(id);
+    if (!token) {
+      return res.status(404).json({ message: 'Token not found' });
+    }
+    if (token.revokedAt !== null) {
+      return res.status(400).json({ message: 'Token is already revoked' });
+    }
+    if (token.expiresAt !== null) {
+      return res.status(400).json({ message: 'This link already has an expiry' });
+    }
+
+    const expiresAt = await autoLoginService.applyMaxLifetime(id);
+
+    await logAuditEvent(req, 'auto_login_expiry_set', 'auto_login_token', id, {
+      targetUserId: token.userId,
+      expiresAt,
+    });
+
+    res.json({ id, expiresAt });
+  } catch (error) {
+    console.error('[AUTO-LOGIN] Error setting expiry:', error);
+    res.status(500).json({ message: 'Error setting expiry on auto-login link' });
+  }
+});
+
 // ============================================
 // Public routes (no auth required)
 // ============================================
@@ -268,6 +313,11 @@ publicRouter.get('/:token', async (req: Request, res: Response) => {
     const user = await storage.getUser(validation.userId);
     if (!user) {
       console.log(`[AUTO-LOGIN] Target user not found: ${validation.userId}`);
+      return res.redirect('/login?error=invalid_link');
+    }
+
+    if (isAccountDisabled(user)) {
+      console.log(`[AUTO-LOGIN] Refused: account ${user.id} is disabled`);
       return res.redirect('/login?error=invalid_link');
     }
 

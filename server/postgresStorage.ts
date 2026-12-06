@@ -1,4 +1,5 @@
-import { db } from './db';
+import { db, pool } from './db';
+import { deleteUserAndData } from './utils/accountCleanup';
 import { IStorage } from './storage';
 import { encryptSecret, decryptSecret } from './utils/encryption';
 import {
@@ -137,9 +138,32 @@ export class PostgresStorage implements IStorage {
     return await db.select().from(users).where(eq(users.teamId, teamId));
   }
 
+  /**
+   * Deletes the account together with what it owns (booking links, connected
+   * calendars, login links, settings ...), in one transaction, so nothing of
+   * a deleted account stays reachable. See utils/accountCleanup.ts for what
+   * is removed, handed over and kept.
+   */
   async deleteUser(id: number): Promise<boolean> {
-    const result = await db.delete(users).where(eq(users.id, id)).returning();
-    return result.length > 0;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await deleteUserAndData(client, id);
+      await client.query('COMMIT');
+
+      for (const link of result.deleted) {
+        console.log(`[account-cleanup] Deleted booking link ${link.id} (/${link.slug}) with account ${id}`);
+      }
+      for (const link of result.reassigned) {
+        console.log(`[account-cleanup] Team booking link ${link.id} (/${link.slug}) passed from account ${id} to ${link.newOwner}`);
+      }
+      return result.userDeleted;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async getAllUsers(): Promise<User[]> {

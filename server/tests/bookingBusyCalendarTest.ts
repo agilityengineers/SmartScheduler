@@ -68,6 +68,13 @@ async function main(): Promise<void> {
 
   await initializeDatabase();
 
+  // The public booking route is rate limited per client, with the count kept
+  // in this database. Clear this client's count so repeated runs against the
+  // same test database do not start out throttled.
+  const clearBookingThrottle = () =>
+    pool.query(`DELETE FROM rate_limit_hits WHERE key LIKE 'public-booking%'`).catch(() => {});
+  await clearBookingThrottle();
+
   const DAY = nextMonday();
   const at = (hhmm: string) => fromZonedTime(`${DAY}T${hhmm}:00`, TZ);
   const stamp = Date.now();
@@ -195,6 +202,7 @@ async function main(): Promise<void> {
     await pool.query('DELETE FROM calendar_integrations WHERE id = $1', [integration.id]).catch(() => {});
     await pool.query('DELETE FROM settings WHERE user_id = $1', [host.id]).catch(() => {});
     await pool.query('DELETE FROM users WHERE id = $1', [host.id]).catch(() => {});
+    await clearBookingThrottle();
     await pool.end().catch(() => {});
     console.log = realLog;
   }

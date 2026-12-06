@@ -44,7 +44,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { PlusCircle, Pencil, Trash2, Users, Building, UserPlus, CreditCard, Shield, Settings, Globe, Clock, Key, Mail, RefreshCw, Search, Link2, Copy, Check } from 'lucide-react';
+import { PlusCircle, Pencil, Trash2, Users, Building, UserPlus, CreditCard, Shield, Settings, Globe, Clock, Key, Mail, RefreshCw, Search, Link2, Copy, Check, Lock, LockOpen } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { Checkbox } from '@/components/ui/checkbox';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -938,7 +938,7 @@ export default function AdminDashboard() {
         credentials: 'include',
         body: JSON.stringify({
           userId: generateLinkUserId,
-          expiresIn: generateLinkExpiry === 'indefinite' ? null : generateLinkExpiry,
+          expiresIn: generateLinkExpiry,
           label: generateLinkLabel || undefined,
         }),
       });
@@ -956,6 +956,56 @@ export default function AdminDashboard() {
       toast({
         title: 'Error',
         description: error instanceof Error ? error.message : 'Failed to generate link',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  // Stop (or allow again) an account signing in, without deleting it.
+  const setAccountDisabled = async (user: User, disabled: boolean) => {
+    if (disabled && !window.confirm(
+      `Disable sign-in for ${user.username}? They will be signed out and their login links revoked. Nothing they own is deleted.`
+    )) return;
+    try {
+      const response = await fetch(`/api/admin/accounts/${user.id}/${disabled ? 'disable' : 'enable'}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.message || 'Request failed');
+      }
+      toast({ title: disabled ? 'Account disabled' : 'Account enabled', description: user.username });
+      fetchData();
+    } catch (error) {
+      toast({
+        title: 'Error',
+        description: error instanceof Error ? error.message : 'Request failed',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  // Give a link that predates the lifetime limit an expiry instead of revoking it.
+  const setAutoLoginExpiry = async (tokenId: number) => {
+    try {
+      const response = await fetch(`/api/admin/auto-login/${tokenId}/expire`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.message || 'Failed to set expiry');
+      }
+      const result = await response.json();
+      toast({ title: 'Expiry set', description: `This link now expires ${new Date(result.expiresAt).toLocaleString()}` });
+      fetchData();
+    } catch (error) {
+      toast({
+        title: 'Error',
+        description: error instanceof Error ? error.message : 'Failed to set expiry',
         variant: 'destructive',
       });
     }
@@ -1623,7 +1673,17 @@ export default function AdminDashboard() {
                         filteredUsers.map((user) => (
                           <TableRow key={user.id}>
                             <TableCell>{user.id}</TableCell>
-                            <TableCell>{user.username}</TableCell>
+                            <TableCell>
+                              {user.username}
+                              {user.disabledAt && (
+                                <span
+                                  className="ml-2 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-neutral-200 text-neutral-700 dark:bg-slate-700 dark:text-slate-200"
+                                  title={user.disabledReason || 'This account cannot sign in'}
+                                >
+                                  Disabled
+                                </span>
+                              )}
+                            </TableCell>
                             <TableCell>{user.email}</TableCell>
                             <TableCell>{user.displayName || '-'}</TableCell>
                             <TableCell>{user.role}</TableCell>
@@ -1665,6 +1725,14 @@ export default function AdminDashboard() {
                                   onClick={() => resendCredentials(user.id, user.email)}
                                 >
                                   <Mail className="h-4 w-4" />
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="icon"
+                                  title={user.disabledAt ? 'Enable sign-in' : 'Disable sign-in'}
+                                  onClick={() => setAccountDisabled(user, !user.disabledAt)}
+                                >
+                                  {user.disabledAt ? <LockOpen className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
                                 </Button>
                                 <Button
                                   variant="outline"
@@ -2021,7 +2089,19 @@ export default function AdminDashboard() {
                                   </span>
                                 </div>
                               ) : (
-                                <span className="text-xs px-2 py-0.5 rounded bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300">Indefinite</span>
+                                <div className="space-y-1">
+                                  <span className="text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">No expiry - needs review</span>
+                                  <div>
+                                    <Button
+                                      variant="link"
+                                      size="sm"
+                                      className="h-auto p-0 text-xs"
+                                      onClick={() => setAutoLoginExpiry(token.id)}
+                                    >
+                                      Expire in 30 days
+                                    </Button>
+                                  </div>
+                                </div>
                               )}
                             </TableCell>
                             <TableCell>{token.useCount || 0}</TableCell>
@@ -2305,7 +2385,8 @@ export default function AdminDashboard() {
                         <SelectItem value="15m">15 Minutes</SelectItem>
                         <SelectItem value="1h">1 Hour</SelectItem>
                         <SelectItem value="24h">24 Hours</SelectItem>
-                        <SelectItem value="indefinite">Indefinite (until revoked)</SelectItem>
+                        <SelectItem value="7d">7 Days</SelectItem>
+                        <SelectItem value="30d">30 Days (maximum)</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -2333,9 +2414,9 @@ export default function AdminDashboard() {
                       </Button>
                     </div>
                     <p className="text-xs text-muted-foreground mt-2">
-                      Share this link securely. {generateLinkExpiry === 'indefinite'
-                        ? 'This link will remain active until you revoke it.'
-                        : `This link expires in ${generateLinkExpiry === '15m' ? '15 minutes' : generateLinkExpiry === '1h' ? '1 hour' : '24 hours'}.`}
+                      Share this link securely. This link expires in {({
+                        '15m': '15 minutes', '1h': '1 hour', '24h': '24 hours', '7d': '7 days', '30d': '30 days',
+                      } as Record<string, string>)[generateLinkExpiry] || '30 days'}, or sooner if you revoke it.
                     </p>
                   </div>
                 </div>
