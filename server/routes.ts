@@ -13,12 +13,10 @@ import { fileURLToPath } from "url";
 import { readFile } from "fs/promises";
 import 'express-session';
 
-// Extend the express-session SessionData interface
+// Extend the express-session SessionData interface. The session no longer
+// carries identity (Clerk does); it only remembers the entry domain.
 declare module 'express-session' {
   interface SessionData {
-    userId?: number;
-    username?: string;
-    userRole?: string;
     entryDomain?: string; // Track which domain the user entered through
   }
 }
@@ -57,6 +55,7 @@ import stripeProductsManagerRoutes from './routes/stripeProductsManager';
 import bookingPathsRoutes from './routes/bookingPaths';
 import adminBookingLinksRoutes from './routes/adminBookingLinks';
 import smartSchedulerWebhookRoutes from './routes/smartSchedulerWebhook';
+import clerkWebhookRoutes from './routes/clerkWebhook';
 import zoomWebhookRoutes from './routes/zoomWebhook';
 import unsubscribeRoutes from './routes/unsubscribe';
 import analyticsRoutes from './routes/analytics';
@@ -81,6 +80,8 @@ import invitationsRoutes from './routes/invitations';
 import outOfOfficeRoutes from './routes/outOfOffice';
 import customBookingDomainRoutes from './routes/customBookingDomains';
 import { db, pool } from './db';
+import { authMiddleware as clerkAuthMiddleware, resolveRequestUser } from './auth/clerkAuth';
+import { oauthCallbackIdentity, withSignedState } from './auth/oauthState';
 import { eq, and, lt, gt, gte, lte } from 'drizzle-orm';
 import { StripeService, STRIPE_PRICES } from './services/stripe';
 import { 
@@ -100,49 +101,8 @@ declare global {
   }
 }
 
-// Authentication middleware
-const authMiddleware = async (req: Request, res: Response, next: NextFunction) => {
-  console.log("-----------------------------------");
-  console.log(`[authMiddleware] Processing request to ${req.method} ${req.url}`);
-  
-  // Use session-based authentication
-  if (!req.session.userId) {
-    console.log("[authMiddleware] No userId found in session");
-    return res.status(401).json({ message: 'Unauthorized: Please log in' });
-  }
-  
-  console.log(`[authMiddleware] Found userId in session: ${req.session.userId}`);
-  
-  try {
-    const userId = req.session.userId;
-    console.log(`[authMiddleware] Looking up user with ID: ${userId}`);
-    const user = await storage.getUser(userId);
-    
-    if (!user) {
-      console.log(`[authMiddleware] No user found with ID: ${userId}`);
-      // Clear the invalid session
-      req.session.destroy((err) => {
-        if (err) {
-          console.error('[authMiddleware] Error destroying session:', err);
-        }
-      });
-      return res.status(401).json({ message: 'Unauthorized: User not found' });
-    }
-    
-    console.log(`[authMiddleware] User found: ${user.username}, Role: ${user.role}, Organization: ${user.organizationId}, Team: ${user.teamId}`);
-    
-    req.userId = user.id;
-    req.userRole = user.role;
-    req.organizationId = user.organizationId;
-    req.teamId = user.teamId;
-    
-    console.log(`[authMiddleware] Authentication successful, proceeding to next middleware`);
-    next();
-  } catch (error) {
-    console.error('[authMiddleware] Authentication error:', error);
-    res.status(500).json({ message: 'Error authenticating user', error: (error as Error).message });
-  }
-};
+// Authentication middleware: Clerk session → our users row. See server/auth/clerkAuth.ts.
+const authMiddleware = clerkAuthMiddleware;
 
 // Role-based authorization middleware
 const roleCheck = (allowedRoles: string[]) => {
@@ -222,6 +182,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use('/api/unsubscribe', unsubscribeRoutes);
 
   // Smart-Scheduler webhook endpoints (no authentication - uses HMAC signature verification)
+  // Clerk user/org sync (Svix-signed). Mounted before the generic /api/webhooks router.
+  app.use('/api/webhooks/clerk', clerkWebhookRoutes);
   app.use('/api/webhooks', smartSchedulerWebhookRoutes);
   // Zoom calls this server-to-server with no session, so it is mounted here,
   // outside the authenticated /api/integrations tree.
@@ -912,384 +874,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
   
   // User routes
-  app.post('/api/register', registerRateLimiter, async (req, res) => {
-    try {
-      // Extract additional fields from request body
-      const { 
-        accountType, 
-        isCompanyAccount, 
-        isTeamAccount, 
-        companyName, 
-        teamName, 
-        trialEndDate, 
-        trialPlan, 
-        ...userDataRaw 
-      } = req.body;
-      
-      // Parse the base user data with our schema
-      const userData = insertUserSchema.parse(userDataRaw);
-      
-      // Check if username or email already exists
-      const existingUsername = await storage.getUserByUsername(userData.username);
-      if (existingUsername) {
-        return res.status(400).json({ message: 'Username already exists' });
-      }
-      
-      const existingEmail = await storage.getUserByEmail(userData.email);
-      if (existingEmail) {
-        return res.status(400).json({ message: 'Email already exists' });
-      }
-      
-      // Hash the password before storing it
-      const hashedPassword = await hash(userData.password);
-      userData.password = hashedPassword;
-
-      // Calculate trial end date (14 days from now)
-      const trialEndsAt = new Date();
-      trialEndsAt.setDate(trialEndsAt.getDate() + 14);
-
-      let user;
-      let stripeCustomer = null;
-      let stripeSubscription = null;
-      const fullName = `${userData.firstName} ${userData.lastName}`;
-
-      // For company accounts, create organization and team
-      if (accountType === 'company' && companyName) {
-        try {
-          // Create Stripe customer if Stripe is enabled
-          stripeCustomer = await StripeService.createCustomer(
-            companyName,
-            userData.email,
-            { 
-              user_id: null, // Will update after user creation
-              account_type: 'company',
-              company_name: companyName
-            }
-          );
-
-          // Create the company/organization
-          const organization = await storage.createOrganization({
-            name: companyName,
-            description: `${companyName} organization`,
-            stripeCustomerId: stripeCustomer?.id || null
-          });
-          
-          // Create the user with organization link and emailVerified set to false
-          user = await storage.createUser({
-            ...userData,
-            emailVerified: false,
-            organizationId: organization.id
-          });
-
-          // Update Stripe customer with user ID if created
-          if (stripeCustomer) {
-            await StripeService.updateCustomer(
-              stripeCustomer.id,
-              { metadata: { user_id: user.id.toString() } }
-            );
-          }
-          
-          // Create "Team A" for this organization
-          const team = await storage.createTeam({
-            name: "Team A",
-            description: "Default team for " + companyName,
-            organizationId: organization.id
-          });
-
-          // Create Stripe subscription with 14-day trial period if Stripe is enabled
-          if (stripeCustomer) {
-            stripeSubscription = await StripeService.createSubscription(
-              stripeCustomer.id,
-              STRIPE_PRICES.ORGANIZATION, // Use appropriate price ID
-              1, // Initial quantity
-              14, // 14-day trial
-              { 
-                organization_id: organization.id.toString(),
-                user_id: user.id.toString()
-              }
-            );
-
-            // Save subscription in database if created
-            if (stripeSubscription) {
-              await storage.createSubscription({
-                userId: user.id,
-                organizationId: organization.id,
-                teamId: null,
-                stripeCustomerId: stripeCustomer.id,
-                stripeSubscriptionId: stripeSubscription.id,
-                status: SubscriptionStatus.TRIALING,
-                plan: SubscriptionPlan.ORGANIZATION,
-                quantity: 1, // This will track the number of teams
-                trialEndsAt,
-                currentPeriodStart: new Date(),
-                currentPeriodEnd: trialEndsAt,
-                
-                metadata: {
-                  createdFromRegistration: true,
-                  noCreditCardRequired: true,
-                  initialTeamCount: 1, // Starting with one team
-                  teamsCreated: [team.id], // Track the teams created
-                },
-              });
-            }
-          }
-
-          // Generate verification token and send email with enhanced diagnostics
-          const emailResult = await sendVerificationEmail(user, req.session?.entryDomain);
-
-          res.status(201).json({
-            id: user.id,
-            username: user.username,
-            email: user.email,
-            role: user.role,
-            accountType: 'company',
-            emailVerificationSent: emailResult.success,
-            emailVerificationRequired: true,
-            emailDeliveryMethod: emailResult.deliveryMethod || null,
-            emailMessageId: emailResult.messageId || null,
-            sendGridConfigured: !!process.env.SENDGRID_API_KEY,
-            smtpConfigured: !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS),
-            verificationTs: Date.now(),
-            organizationId: organization.id,
-            organization: { id: organization.id, name: organization.name },
-            team: { id: team.id, name: team.name },
-            trialEndsAt,
-            stripeCustomerId: stripeCustomer?.id || null,
-            stripeSubscriptionId: stripeSubscription?.id || null,
-            hasTrialSubscription: !!stripeSubscription
-          });
-        } catch (error) {
-          console.error('Error creating company account:', error);
-          res.status(500).json({ 
-            message: 'Error creating company account', 
-            error: (error as Error).message 
-          });
-        }
-      } 
-      // For team accounts, create team
-      else if (accountType === 'team' && teamName) {
-        try {
-          // Create Stripe customer if Stripe is enabled
-          stripeCustomer = await StripeService.createCustomer(
-            fullName,
-            userData.email,
-            {
-              user_id: null, // Will update after user creation
-              account_type: 'team',
-              team_name: teamName
-            }
-          );
-
-          // Create the user with emailVerified set to false
-          user = await storage.createUser({
-            ...userData,
-            emailVerified: false
-          });
-
-          // Update Stripe customer with user ID if created
-          if (stripeCustomer) {
-            await StripeService.updateCustomer(
-              stripeCustomer.id,
-              { metadata: { user_id: user.id.toString() } }
-            );
-          }
-
-          // Create the team
-          // Create a special "standalone team" organization for team accounts
-          const standalone = await storage.createOrganization({
-            name: `${fullName}'s Organization`,
-            description: `Organization for ${teamName}`,
-            stripeCustomerId: stripeCustomer?.id // Link to the Stripe customer if available
-          });
-          
-          // Now create the team with the organization ID
-          const team = await storage.createTeam({
-            name: teamName,
-            description: `Team created by ${fullName}`,
-            organizationId: standalone.id // Connect to the standalone organization
-          });
-
-          // Create Stripe subscription with 14-day trial period if Stripe is enabled
-          if (stripeCustomer) {
-            stripeSubscription = await StripeService.createSubscription(
-              stripeCustomer.id,
-              STRIPE_PRICES.TEAM, // Use appropriate price ID
-              1, // Initial quantity
-              14, // 14-day trial
-              {
-                team_id: team.id.toString(),
-                user_id: user.id.toString()
-              }
-            );
-
-            // Save subscription in database if created
-            if (stripeSubscription) {
-              await storage.createSubscription({
-                userId: user.id,
-                organizationId: undefined, // Using undefined instead of null for optional fields
-                teamId: team.id,
-                stripeCustomerId: stripeCustomer.id,
-                stripeSubscriptionId: stripeSubscription.id,
-                status: SubscriptionStatus.TRIALING,
-                plan: SubscriptionPlan.TEAM,
-                quantity: 1, // Single team
-                trialEndsAt,
-                currentPeriodStart: new Date(),
-                currentPeriodEnd: trialEndsAt,
-                
-                metadata: {
-                  createdFromRegistration: true,
-                  noCreditCardRequired: true,
-                  memberCount: 1, // Start with the creator
-                  members: [user.id], // Track members in the team
-                },
-              });
-            }
-          }
-
-          // Associate user with the team
-          await storage.updateUser(user.id, { teamId: team.id });
-
-          // Generate verification token and send email with enhanced diagnostics
-          const emailResult = await sendVerificationEmail(user, req.session?.entryDomain);
-
-          res.status(201).json({
-            id: user.id,
-            username: user.username,
-            email: user.email,
-            role: user.role,
-            accountType: 'team',
-            emailVerificationSent: emailResult.success,
-            emailVerificationRequired: true,
-            emailDeliveryMethod: emailResult.deliveryMethod || null,
-            emailMessageId: emailResult.messageId || null,
-            sendGridConfigured: !!process.env.SENDGRID_API_KEY,
-            smtpConfigured: !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS),
-            verificationTs: Date.now(),
-            teamId: team.id,
-            team: { id: team.id, name: team.name },
-            trialEndsAt,
-            stripeCustomerId: stripeCustomer?.id || null,
-            stripeSubscriptionId: stripeSubscription?.id || null,
-            hasTrialSubscription: !!stripeSubscription
-          });
-        } catch (error) {
-          console.error('Error creating team account:', error);
-          res.status(500).json({
-            message: 'Error creating team account',
-            error: (error as Error).message
-          });
-        }
-      } 
-      else {
-        try {
-          // Check if this is a demo account
-          const isDemoAccount = req.body.isDemoAccount === true;
-          console.log(`Creating individual account. Demo account: ${isDemoAccount ? 'Yes' : 'No'}`);
-          
-          // Create Stripe customer if Stripe is enabled
-          stripeCustomer = await StripeService.createCustomer(
-            fullName,
-            userData.email,
-            {
-              user_id: null, // Will update after user creation
-              account_type: 'individual',
-              is_demo: isDemoAccount ? 'true' : 'false'
-            }
-          );
-
-          // Create regular user with emailVerified set to false
-          user = await storage.createUser({
-            ...userData,
-            emailVerified: false
-          });
-
-          // Update Stripe customer with user ID if created
-          if (stripeCustomer) {
-            await StripeService.updateCustomer(
-              stripeCustomer.id,
-              { metadata: { user_id: user.id.toString() } }
-            );
-          }
-
-          // Create Stripe subscription with 14-day trial period if Stripe is enabled
-          if (stripeCustomer) {
-            // Use demo price if requested, otherwise use regular individual price
-            const priceId = isDemoAccount ? STRIPE_PRICES.INDIVIDUAL_DEMO : STRIPE_PRICES.INDIVIDUAL;
-            
-            stripeSubscription = await StripeService.createSubscription(
-              stripeCustomer.id,
-              priceId,
-              1, // Individual plan quantity
-              14, // 14-day trial
-              { 
-                user_id: user.id.toString(),
-                is_demo: isDemoAccount ? 'true' : 'false'
-              }
-            );
-
-            // Save subscription in database if created
-            if (stripeSubscription) {
-              await storage.createSubscription({
-                userId: user.id,
-                organizationId: undefined,
-                teamId: undefined,
-                stripeCustomerId: stripeCustomer.id,
-                stripeSubscriptionId: stripeSubscription.id,
-                status: SubscriptionStatus.TRIALING,
-                plan: SubscriptionPlan.INDIVIDUAL,
-                quantity: 1,
-                trialEndsAt,
-                currentPeriodStart: new Date(),
-                currentPeriodEnd: trialEndsAt,
-                metadata: {
-                  createdFromRegistration: true,
-                  noCreditCardRequired: true,
-                  isDemoAccount: isDemoAccount,
-                },
-              });
-            }
-          }
-
-          // Generate verification token and send email with enhanced diagnostics
-          const emailResult = await sendVerificationEmail(user, req.session?.entryDomain);
-
-          res.status(201).json({
-            id: user.id,
-            username: user.username,
-            email: user.email,
-            role: user.role,
-            accountType: 'individual',
-            isDemoAccount: isDemoAccount,
-            emailVerificationSent: emailResult.success,
-            emailVerificationRequired: true,
-            emailDeliveryMethod: emailResult.deliveryMethod || null,
-            emailMessageId: emailResult.messageId || null,
-            sendGridConfigured: !!process.env.SENDGRID_API_KEY,
-            smtpConfigured: !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS),
-            verificationTs: Date.now(),
-            trialEndsAt,
-            stripeCustomerId: stripeCustomer?.id || null,
-            stripeSubscriptionId: stripeSubscription?.id || null,
-            hasTrialSubscription: !!stripeSubscription,
-            priceId: isDemoAccount ? STRIPE_PRICES.INDIVIDUAL_DEMO : STRIPE_PRICES.INDIVIDUAL
-          });
-        } catch (error) {
-          console.error('Error creating individual account:', error);
-          res.status(500).json({
-            message: 'Error creating individual account',
-            error: (error as Error).message
-          });
-        }
-      }
-    } catch (error) {
-      console.error('Registration error:', error);
-      res.status(400).json({ 
-        message: 'Invalid user data', 
-        error: (error as Error).message 
-      });
-    }
-  });
+    // Password sign-in, registration, email verification, password change and
+  // reset are handled by Clerk now (/sign-in, /sign-up, and the account page).
+  // The old endpoints answer 410 Gone so stale clients fail clearly.
+  const retiredAuthEndpoint = (_req: Request, res: Response) => {
+    res.status(410).json({
+      message: 'Sign-in is handled by Clerk. Use /sign-in or /sign-up.',
+      signInUrl: '/sign-in',
+      signUpUrl: '/sign-up',
+    });
+  };
+  app.post('/api/register', retiredAuthEndpoint);
   
   // Helper function to send verification email
   async function sendVerificationEmail(user: any, entryDomain?: string) {
@@ -1363,126 +958,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   }
   
   // Email verification route
-  app.get('/api/verify-email', async (req, res) => {
-    try {
-      const token = req.query.token as string;
-      console.log('Received verification request with token:', token ? token.substring(0, 10) + '...' : 'none');
-      
-      if (!token) {
-        console.error('Verification failed: No token provided');
-        return res.status(400).json({ success: false, message: 'Token is required' });
-      }
-      
-      // Validate the token and get the user ID
-      const userId = emailVerificationService.validateToken(token);
-      
-      if (!userId) {
-        console.error('Verification failed: Invalid or expired token');
-        return res.status(400).json({ success: false, message: 'Invalid or expired token' });
-      }
-      
-      console.log('Token validated successfully, user ID:', userId);
-      
-      // Get the user to verify email address
-      const user = await storage.getUser(userId);
-      if (!user) {
-        console.error('Verification failed: User not found');
-        return res.status(404).json({ success: false, message: 'User not found' });
-      }
-      
-      console.log('Found user:', { id: user.id, email: user.email });
-      
-      // Mark the user's email as verified
-      const success = await emailVerificationService.markEmailAsVerified(userId);
-      
-      if (!success) {
-        console.error('Failed to mark email as verified for user:', userId);
-        return res.status(500).json({ success: false, message: 'Failed to verify email' });
-      }
-      
-      console.log('Successfully verified email for user:', { id: user.id, email: user.email });
-      
-      // Consume the token so it can't be used again
-      emailVerificationService.consumeToken(token);
-      console.log('Verification token consumed');
-      
-      // Use the current request's domain for consistency
-      // The user clicked a link that brought them to this domain, so redirect within the same domain
-      const baseUrl = getBaseUrlForDomain(req.session?.entryDomain);
-      console.log('Using domain for login redirect:', baseUrl);
-
-      // Add a simple HTML response instead of redirecting directly
-      // This ensures it works even if API is on a different domain than the frontend
-      const loginUrl = `${baseUrl}/login?verified=true`;
-      console.log('Login URL for redirection:', loginUrl);
-      
-      // Return HTML that immediately redirects to the login page
-      // This approach works even when the domains don't match
-      return res.send(`
-        <!DOCTYPE html>
-        <html>
-          <head>
-            <meta charset="utf-8">
-            <title>Email Verified</title>
-            <meta http-equiv="refresh" content="0;url=${loginUrl}">
-            <script>
-              window.location.href = "${loginUrl}";
-            </script>
-            <style>
-              body {
-                font-family: Arial, sans-serif;
-                margin: 0;
-                padding: 20px;
-                text-align: center;
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-                align-items: center;
-                height: 100vh;
-                background-color: #f9f9f9;
-              }
-              .container {
-                background: white;
-                padding: 30px;
-                border-radius: 8px;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-                max-width: 500px;
-              }
-              h1 {
-                color: #4f46e5;
-              }
-              p {
-                margin: 20px 0;
-                line-height: 1.6;
-              }
-              a {
-                display: inline-block;
-                padding: 10px 20px;
-                background-color: #4f46e5;
-                color: white;
-                text-decoration: none;
-                border-radius: 5px;
-                font-weight: bold;
-                margin-top: 15px;
-              }
-            </style>
-          </head>
-          <body>
-            <div class="container">
-              <h1>Email Verified!</h1>
-              <p>Your email has been successfully verified. You're being redirected to the login page.</p>
-              <p>If you aren't redirected automatically, please click the button below:</p>
-              <a href="${loginUrl}">Go to Login Page</a>
-            </div>
-          </body>
-        </html>
-      `);
-    } catch (error) {
-      console.error('Error verifying email:', error);
-      console.error('Error stack trace:', error instanceof Error ? error.stack : String(error));
-      res.status(500).json({ success: false, message: 'Error verifying email', error: (error as Error).message });
-    }
-  });
+  app.get('/api/verify-email', retiredAuthEndpoint);
 
   // Password hashing function using bcrypt
   async function hash(password: string): Promise<string> {
@@ -1495,169 +971,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
     return await bcrypt.compare(plainPassword, hashedPassword);
   }
 
-  app.post('/api/login', authRateLimiter, async (req, res) => {
-    console.log("[API /api/login] Login attempt started");
-    try {
-      const { username, password } = z.object({
-        username: z.string(),
-        password: z.string()
-      }).parse(req.body);
-      
-      console.log(`[API /api/login] Login attempt for username: ${username}`);
-
-      let user = await storage.getUserByUsername(username);
-      if (!user) {
-        user = await storage.getUserByEmail(username);
-      }
-      console.log(`[API /api/login] User lookup result: ${user ? 'Found' : 'Not found'}`);
-
-      if (!user) {
-        console.log(`[API /api/login] Login failed: User not found`);
-        return res.status(401).json({ message: 'Invalid username or password' });
-      }
-
-      // Use bcrypt to compare the plain password with the hashed password
-      const passwordMatch = await comparePassword(password, user.password);
-
-      if (!passwordMatch) {
-        console.log(`[API /api/login] Login failed: Password mismatch`);
-        return res.status(401).json({ message: 'Invalid username or password' });
-      }
-      
-      // Check if email is verified
-      if (user.emailVerified === false) {
-        console.log(`[API /api/login] User email not verified. Sending verification email to: ${user.email}`);
-        // Regenerate verification token and send a new verification email with enhanced diagnostics
-        const emailResult = await sendVerificationEmail(user, req.session?.entryDomain);
-        console.log(`[API /api/login] Verification email sent result:`, emailResult);
-        
-        return res.status(403).json({ 
-          message: 'Email verification required',
-          emailVerificationSent: emailResult.success,
-          emailDeliveryMethod: emailResult.deliveryMethod || null,
-          emailMessageId: emailResult.messageId || null,
-          email: user.email,
-          sendGridConfigured: !!process.env.SENDGRID_API_KEY,
-          smtpConfigured: !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS),
-          verificationTs: Date.now() // Timestamp of when verification was attempted
-        });
-      }
-      
-      console.log(`[API /api/login] Login authentication successful. Setting session for user ID: ${user.id}, Role: ${user.role}`);
-      
-      // Set the session data
-      req.session.userId = user.id;
-      req.session.username = user.username;
-      req.session.userRole = user.role;
-      
-      console.log(`[API /api/login] Session data set, saving session...`);
-      
-      // Save the session before responding
-      req.session.save((err) => {
-        if (err) {
-          console.error('[API /api/login] Error saving session:', err);
-          return res.status(500).json({ message: 'Error during login' });
-        }
-        
-        console.log(`[API /api/login] Session saved successfully, returning user data`);
-
-        // Check if user needs to change password
-        if (user.forcePasswordChange) {
-          console.log(`[API /api/login] User ${user.username} must change password on first login`);
-        }
-
-        // Include role, organization and team information
-        res.json({
-          id: user.id,
-          username: user.username,
-          email: user.email,
-          role: user.role,
-          organizationId: user.organizationId,
-          teamId: user.teamId,
-          displayName: user.displayName,
-          forcePasswordChange: user.forcePasswordChange || false
-        });
-      });
-    } catch (error) {
-      res.status(400).json({ message: 'Invalid login data', error: (error as Error).message });
-    }
-  });
+  app.post('/api/login', retiredAuthEndpoint);
 
   // Change password endpoint (used for forced password changes and voluntary changes)
-  app.post('/api/change-password', authMiddleware, async (req, res) => {
-    try {
-      const { currentPassword, newPassword, confirmPassword } = z.object({
-        currentPassword: z.string().min(1, 'Current password is required'),
-        newPassword: z.string().min(8, 'New password must be at least 8 characters'),
-        confirmPassword: z.string()
-      }).parse(req.body);
-
-      if (newPassword !== confirmPassword) {
-        return res.status(400).json({ message: 'New passwords do not match' });
-      }
-
-      const userId = req.userId;
-      if (!userId) {
-        return res.status(401).json({ message: 'Not authenticated' });
-      }
-
-      const user = await storage.getUser(userId);
-      if (!user) {
-        return res.status(404).json({ message: 'User not found' });
-      }
-
-      // Verify current password
-      const passwordMatch = await comparePassword(currentPassword, user.password);
-      if (!passwordMatch) {
-        return res.status(401).json({ message: 'Current password is incorrect' });
-      }
-
-      // Hash and update the new password
-      const hashedPassword = await hash(newPassword);
-      const updatedUser = await storage.updateUser(userId, {
-        password: hashedPassword,
-        forcePasswordChange: false // Clear the forced password change flag
-      });
-
-      if (!updatedUser) {
-        return res.status(500).json({ message: 'Failed to update password' });
-      }
-
-      console.log(`✅ Password changed successfully for user: ${user.username}`);
-      res.json({ message: 'Password changed successfully' });
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: 'Validation error', errors: error.errors });
-      }
-      console.error('Error changing password:', error);
-      res.status(500).json({ message: 'Error changing password', error: (error as Error).message });
-    }
-  });
+  app.post('/api/change-password', retiredAuthEndpoint);
 
   // Logout endpoint
-  app.post('/api/logout', (req, res) => {
-    console.log('[API /api/logout] Logout request received');
-
-    if (!req.session.userId) {
-      console.log('[API /api/logout] No active session found');
-      return res.status(400).json({ message: 'No active session' });
-    }
-
-    const username = req.session.username;
-    console.log(`[API /api/logout] Logging out user: ${username}`);
-
-    // Destroy the session
-    req.session.destroy((err) => {
-      if (err) {
-        console.error('[API /api/logout] Error destroying session:', err);
-        return res.status(500).json({ message: 'Error during logout' });
-      }
-
-      console.log(`[API /api/logout] Session destroyed successfully for user: ${username}`);
-      res.clearCookie('connect.sid'); // Clear the session cookie
-      res.json({ message: 'Logged out successfully' });
-    });
-  });
+  app.post('/api/logout', retiredAuthEndpoint);
 
   // Password reset routes
   
@@ -1730,386 +1050,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   };
   
-  app.post('/api/reset-password/request', async (req, res) => {
-    console.log('[API] Password reset request initiated');
-    try {
-      const { email } = z.object({
-        email: z.string().email()
-      }).parse(req.body);
-      
-      // Get client IP address for rate limiting
-      const ip = req.ip || req.socket.remoteAddress || 'unknown';
-      const rateLimitKey = `${ip}:${email.toLowerCase()}`;
-      
-      // Check if rate limited
-      if (resetRateLimiter.isLimited(rateLimitKey)) {
-        const timeRemaining = resetRateLimiter.getTimeRemaining(rateLimitKey);
-        console.log(`[API] Rate limit exceeded for password reset: ${rateLimitKey}`);
-        return res.status(429).json({
-          success: false,
-          message: `Too many password reset attempts. Please try again in ${Math.ceil(timeRemaining / 60)} minutes.`,
-          timeRemaining
-        });
-      }
-      
-      // Record this attempt
-      resetRateLimiter.addAttempt(rateLimitKey);
-      const remainingAttempts = resetRateLimiter.getRemainingAttempts(rateLimitKey);
-
-      // Find user by email
-      const user = await storage.getUserByEmail(email);
-
-      // Always return success even if user is not found for security reasons
-      if (!user) {
-        return res.json({ success: true });
-      }
-
-      try {
-        // Generate reset token
-        const token = await passwordResetService.generateToken(user.id, user.email);
-
-        // Create reset link - use the domain the user entered through for consistency
-        const baseUrl = getBaseUrlForDomain(req.session?.entryDomain);
-
-        // Direct the user straight to the frontend route instead of going through an API endpoint
-        const resetLink = `${baseUrl}/set-new-password?token=${token}`;
-
-        // Send email with reset link
-        // Pass the entry domain for domain-aware FROM address
-        try {
-          const emailSent = await emailService.sendPasswordResetEmail(user.email, resetLink, req.session?.entryDomain);
-
-          if (!emailSent) {
-            console.error('[API] Failed to send password reset email');
-          }
-        } catch (emailError) {
-          console.error('[API] Error sending password reset email:', emailError);
-        }
-
-        res.json({ success: true });
-      } catch (tokenError) {
-        console.error('[API] Error generating password reset token:', tokenError);
-        // Still return success for security reasons
-        res.json({ success: true });
-      }
-    } catch (error) {
-      console.error('[API] Error in password reset request:', error);
-      res.status(400).json({ success: false, message: 'Invalid request', error: (error as Error).message });
-    }
-  });
+  app.post('/api/reset-password/request', retiredAuthEndpoint);
   
   // Direct endpoint for password reset
-  app.get('/api/reset-password', async (req, res) => {
-    try {
-      const token = req.query.token as string;
-      
-      if (!token) {
-        return res.status(400).json({ success: false, message: 'Token is required' });
-      }
-      
-      // Validate the token
-      const userId = await passwordResetService.validateToken(token);
-      
-      // Use the current request's domain for consistency
-      // The user clicked a link that brought them to this domain, so redirect within the same domain
-      const baseUrl = getBaseUrlForDomain(req.session?.entryDomain);
-      console.log('Using domain for password reset redirect:', baseUrl);
-
-      // Create the redirect URL based on the token validation
-      const redirectUrl = userId
-        ? `${baseUrl}/set-new-password?token=${token}`
-        : `${baseUrl}/reset-password?error=invalid`;
-        
-      // Return HTML that immediately redirects to the appropriate page
-      // This approach works even when the domains don't match
-      return res.send(`
-        <!DOCTYPE html>
-        <html>
-          <head>
-            <meta charset="utf-8">
-            <title>Password Reset</title>
-            <meta http-equiv="refresh" content="0;url=${redirectUrl}">
-            <script>
-              window.location.href = "${redirectUrl}";
-            </script>
-            <style>
-              body {
-                font-family: Arial, sans-serif;
-                margin: 0;
-                padding: 20px;
-                text-align: center;
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-                align-items: center;
-                height: 100vh;
-                background-color: #f9f9f9;
-              }
-              .container {
-                background: white;
-                padding: 30px;
-                border-radius: 8px;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-                max-width: 500px;
-              }
-              h1 {
-                color: #4f46e5;
-              }
-              p {
-                margin: 20px 0;
-                line-height: 1.6;
-              }
-              a {
-                display: inline-block;
-                padding: 10px 20px;
-                background-color: #4f46e5;
-                color: white;
-                text-decoration: none;
-                border-radius: 5px;
-                font-weight: bold;
-                margin-top: 15px;
-              }
-            </style>
-          </head>
-          <body>
-            <div class="container">
-              <h1>${userId ? 'Reset Your Password' : 'Invalid Reset Link'}</h1>
-              <p>${userId 
-                ? 'You will be redirected to set your new password.' 
-                : 'This password reset link is invalid or has expired.'}</p>
-              <p>If you aren't redirected automatically, please click the button below:</p>
-              <a href="${redirectUrl}">${userId ? 'Reset Password' : 'Back to Reset Password Page'}</a>
-            </div>
-          </body>
-        </html>
-      `);
-    } catch (error) {
-      console.error('Error processing reset password:', error);
-      // Use the current request's domain for consistency
-      const baseUrl = getBaseUrlForDomain(req.session?.entryDomain);
-      console.log('Using domain for error redirect:', baseUrl);
-      const errorUrl = `${baseUrl}/reset-password?error=server`;
-      
-      // Return HTML with error information
-      return res.send(`
-        <!DOCTYPE html>
-        <html>
-          <head>
-            <meta charset="utf-8">
-            <title>Password Reset Error</title>
-            <meta http-equiv="refresh" content="0;url=${errorUrl}">
-            <script>
-              window.location.href = "${errorUrl}";
-            </script>
-            <style>
-              body {
-                font-family: Arial, sans-serif;
-                margin: 0;
-                padding: 20px;
-                text-align: center;
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-                align-items: center;
-                height: 100vh;
-                background-color: #f9f9f9;
-              }
-              .container {
-                background: white;
-                padding: 30px;
-                border-radius: 8px;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-                max-width: 500px;
-              }
-              h1 {
-                color: #e53e3e;
-              }
-              p {
-                margin: 20px 0;
-                line-height: 1.6;
-              }
-              a {
-                display: inline-block;
-                padding: 10px 20px;
-                background-color: #4f46e5;
-                color: white;
-                text-decoration: none;
-                border-radius: 5px;
-                font-weight: bold;
-                margin-top: 15px;
-              }
-            </style>
-          </head>
-          <body>
-            <div class="container">
-              <h1>Server Error</h1>
-              <p>We encountered an error processing your password reset request. Please try again later.</p>
-              <p>If you aren't redirected automatically, please click the button below:</p>
-              <a href="${errorUrl}">Back to Reset Password Page</a>
-            </div>
-          </body>
-        </html>
-      `);
-    }
-  });
+  app.get('/api/reset-password', retiredAuthEndpoint);
   
   // Validate password reset token with enhanced status information
-  app.get('/api/reset-password/validate', async (req, res) => {
-    try {
-      console.log(`[TOKEN-VALIDATION] Starting token validation request`);
-      
-      const token = req.query.token as string;
-      const clientIP = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-      
-      console.log(`[TOKEN-VALIDATION] Request from IP: ${clientIP}`);
-      
-      if (!token) {
-        console.log(`[TOKEN-VALIDATION] Token missing in request`);
-        return res.status(400).json({ 
-          valid: false, 
-          status: 'not_found',
-          message: 'Token is required' 
-        });
-      }
-      
-      console.log(`[TOKEN-VALIDATION] Validating token: ${token.substring(0, 10)}...`);
-      
-      // Use the more robust getTokenStatus method for detailed validation
-      const tokenResult = await passwordResetService.getTokenStatus(token);
-      
-      console.log(`[TOKEN-VALIDATION] Token status: ${tokenResult.status}`);
-      
-      if (tokenResult.status === 'valid') {
-        console.log(`[TOKEN-VALIDATION] Valid token for user ID: ${tokenResult.userId}`);
-        
-        // Get user email for additional validation
-        const email = await passwordResetService.getEmailFromToken(token);
-        console.log(`[TOKEN-VALIDATION] Token email: ${email}`);
-        
-        return res.json({ 
-          valid: true, 
-          status: 'valid',
-          message: 'Valid reset link',
-          // Include sanitized user info for UI personalization if needed
-          user: email ? { email: email.split('@')[0] + '@...' } : undefined
-        });
-      } else {
-        // For invalid tokens, return the specific reason
-        console.log(`[TOKEN-VALIDATION] Invalid token reason: ${tokenResult.status}`);
-        return res.json({
-          valid: false,
-          status: tokenResult.status,
-          message: tokenResult.message
-        });
-      }
-    } catch (error) {
-      console.error('Error validating reset token:', error);
-      res.status(500).json({ 
-        valid: false, 
-        status: 'error',
-        message: 'Error validating token', 
-        error: (error as Error).message,
-        stack: process.env.NODE_ENV === 'production' ? undefined : (error as Error).stack
-      });
-    }
-  });
+  app.get('/api/reset-password/validate', retiredAuthEndpoint);
   
   // Reset password with token - Enhanced with better diagnostics
-  app.post('/api/reset-password/reset', async (req, res) => {
-    try {
-      console.log(`[PASSWORD-RESET] Starting password reset process`);
-      
-      const { token, password } = z.object({
-        token: z.string(),
-        password: z.string().min(8) // Ensure password meets minimum requirements
-      }).parse(req.body);
-      
-      console.log(`[PASSWORD-RESET] Token validation: ${token.substring(0, 10)}...`);
-      
-      // Get detailed token validation information
-      const tokenResult = await passwordResetService.getTokenStatus(token);
-      
-      // If token is invalid, return specific error message
-      if (tokenResult.status !== 'valid') {
-        console.log(`[PASSWORD-RESET] Invalid token: ${tokenResult.status}`);
-        return res.status(400).json({ 
-          success: false, 
-          status: tokenResult.status,
-          message: tokenResult.message 
-        });
-      }
-      
-      const userId = tokenResult.userId;
-      if (!userId) {
-        console.log(`[PASSWORD-RESET] Token valid but no user ID found`);
-        return res.status(400).json({ success: false, message: 'Invalid token: no user associated' });
-      }
-      
-      // Update user's password
-      console.log(`[PASSWORD-RESET] Getting user with ID: ${userId}`);
-      const user = await storage.getUser(userId);
-      
-      if (!user) {
-        console.log(`[PASSWORD-RESET] User not found: ${userId}`);
-        return res.status(404).json({ success: false, message: 'User not found' });
-      }
-      
-      console.log(`[PASSWORD-RESET] Updating password for user: ${user.username}`);
-      
-      // Hash the password before storing it
-      const hashedPassword = await hash(password);
-      await storage.updateUser(userId, { password: hashedPassword });
-      
-      // Consume token so it can't be used again
-      console.log(`[PASSWORD-RESET] Consuming token: ${token.substring(0, 10)}...`);
-      await passwordResetService.consumeToken(token);
-      
-      console.log(`[PASSWORD-RESET] Password reset successful for user: ${user.username}`);
-      res.json({ 
-        success: true,
-        message: 'Password has been successfully reset'
-      });
-    } catch (error) {
-      console.error('[PASSWORD-RESET] Error resetting password:', error);
-      console.error('Error details:', error instanceof Error ? error.stack : String(error));
-      
-      // Specific error handling for common cases
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'Password validation failed. Ensure your password is at least 8 characters long.',
-          errors: error.errors
-        });
-      }
-      
-      res.status(500).json({ 
-        success: false, 
-        message: 'Error processing your password reset request',
-        errorType: error instanceof Error ? error.name : 'Unknown error'
-      });
-    }
-  });
+  app.post('/api/reset-password/reset', retiredAuthEndpoint);
 
-  // OAuth callbacks are top-level browser redirects back from the provider, so
-  // an expired/absent session would otherwise hit authMiddleware and dump a raw
-  // JSON 401 into the user's browser at the end of a successful consent flow.
-  // Bounce them to the login page with a message instead.
+  // OAuth callbacks are top-level browser redirects back from the provider.
+  // The signed `state` (server/auth/oauthState.ts) identifies who started the
+  // connection, so a Clerk session that expired on the consent screen doesn't
+  // matter, and a forged or replayed state is refused.
   app.get(
     ['/api/integrations/google/callback',
      '/api/integrations/outlook/callback',
      '/api/integrations/zoom/callback'],
-    (req: Request, res: Response, next: NextFunction) => {
-      if (!req.session?.userId) {
-        const provider = req.path.split('/')[3] || 'calendar';
-        console.warn(`[OAuth] ${provider} callback arrived without a session; redirecting to login`);
-        return res.redirect(
-          `/login?error=session_expired&reason=${encodeURIComponent(
-            `Your session expired during the ${provider} connection. Please log in and connect again.`
-          )}`
-        );
-      }
-      next();
-    }
+    oauthCallbackIdentity
   );
 
   // Protected routes
@@ -2128,29 +1088,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // SECURITY FIX: Removed dangerous /api/debug/reset-password/token-test endpoint that allowed anyone to generate and validate password reset tokens without authentication
 
   // Special verification test page for problematic users
-  app.get('/verify-reset', async (req, res) => {
-    try {
-      // Get the directory path using ESM approach
-      const __filename = fileURLToPath(import.meta.url);
-      const __dirname = path.dirname(__filename);
-      
-      const verificationPath = path.join(__dirname, 'verification-test.html');
-      console.log(`Loading verification page from: ${verificationPath}`);
-      
-      // Read file using fs/promises
-      const verificationHtml = await readFile(verificationPath, 'utf8');
-      
-      // Serve the HTML page
-      res.setHeader('Content-Type', 'text/html');
-      res.send(verificationHtml);
-      
-      console.log('📋 Verification test page accessed');
-    } catch (error) {
-      console.error('Error serving verification test page:', error);
-      console.error('Error details:', error instanceof Error ? error.stack : String(error));
-      res.status(500).send('Error loading verification page');
-    }
-  });
+    app.get('/verify-reset', (_req, res) => res.redirect(302, '/sign-in'));
 
   // Test email endpoint (API version) - requires an authenticated session and is
   // rate limited so it cannot be used as an anonymous open email relay.
@@ -2318,43 +1256,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // SECURITY FIX: Removed dangerous /api/debug/all-users endpoint that exposed all user data without authentication
 
   // Production troubleshooting endpoint for checking user permissions
-  app.get('/api/auth-status', async (req, res) => {
-    console.log("[API /api/auth-status] Checking auth status");
-    
-    // Check if session exists
-    const sessionExists = !!req.session.userId;
-    console.log(`[API /api/auth-status] Session exists: ${sessionExists}`);
-    
-    // Detailed session data (without sensitive info)
-    const sessionData = {
-      userId: req.session.userId || null,
-      username: req.session.username || null,
-      userRole: req.session.userRole || null
-    };
-    
-    let userData = null;
-    if (sessionData.userId) {
-      try {
-        const user = await storage.getUser(sessionData.userId);
-        if (user) {
-          // Don't send password
-          const { password, ...safeUserData } = user;
-          userData = safeUserData;
-          console.log(`[API /api/auth-status] Found user: ${userData.username}, Role: ${userData.role}`);
-        } else {
-          console.log(`[API /api/auth-status] No user found with ID: ${sessionData.userId}`);
-        }
-      } catch (error) {
-        console.error(`[API /api/auth-status] Error fetching user: ${error}`);
-      }
-    }
-    
+    app.get('/api/auth-status', async (req, res) => {
+    // Diagnostic: is there a Clerk session on this request, and which user is it?
+    // Public on purpose (an unauthenticated caller just sees isAuthenticated: false).
+    const resolved = await resolveRequestUser(req).catch(() => null);
+    const user = resolved && resolved.ok ? resolved.user : null;
     res.json({
-      isAuthenticated: sessionExists,
-      sessionData,
-      userData,
+      isAuthenticated: !!user,
+      authProvider: 'clerk',
+      sessionData: user ? { userId: user.id, username: user.username, userRole: resolved && resolved.ok ? resolved.role : null } : null,
+      userData: user ? (({ password, ...rest }) => rest)(user) : null,
       environment: process.env.NODE_ENV || 'development',
-      usingPostgres: process.env.NODE_ENV === 'production'
     });
   });
   
@@ -3298,7 +2210,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const originDomain = req.session?.entryDomain || req.get('host')?.split(':')[0];
 
       const service = new GoogleCalendarService(req.userId);
-      const authUrl = await service.getAuthUrl(originDomain);
+      const authUrl = withSignedState(await service.getAuthUrl(originDomain), req.userId);
       res.json({ authUrl, name: calendarName });
     } catch (error) {
       res.status(500).json({ message: 'Error generating auth URL', error: (error as Error).message });
@@ -3478,7 +2390,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const originDomain = req.session?.entryDomain || req.get('host')?.split(':')[0];
 
       const service = new OutlookCalendarService(req.userId);
-      const authUrl = await service.getAuthUrl(originDomain);
+      const authUrl = withSignedState(await service.getAuthUrl(originDomain), req.userId);
       res.json({ authUrl, name: calendarName });
     } catch (error) {
       res.status(500).json({ message: 'Error generating auth URL', error: (error as Error).message });
@@ -4182,7 +3094,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         originDomain = req.get('host')?.split(':')[0] || '';
       }
 
-      const authUrl = generateZoomAuthUrl(calendarName, originDomain);
+      const authUrl = withSignedState(generateZoomAuthUrl(calendarName, originDomain), req.userId);
       res.json({ authUrl, name: calendarName });
     } catch (error) {
       res.status(500).json({ message: 'Error generating Zoom auth URL', error: (error as Error).message });

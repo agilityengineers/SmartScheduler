@@ -8,7 +8,7 @@ const router = Router();
  */
 export async function logAuditEvent(req: Request, action: string, entityType?: string, entityId?: number, details?: Record<string, any>) {
   try {
-    const userId = (req.session as any)?.userId || null;
+    const userId = req.userId || null;
     const user = userId ? await storage.getUser(userId) : undefined;
     const organizationId = user?.organizationId || null;
 
@@ -32,7 +32,7 @@ export async function logAuditEvent(req: Request, action: string, entityType?: s
  */
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     if (!userId) return res.status(401).json({ message: 'Not authenticated' });
 
     const user = await storage.getUser(userId);

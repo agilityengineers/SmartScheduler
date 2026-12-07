@@ -43,7 +43,17 @@ export type SubscriptionStatusType = (typeof SubscriptionStatus)[keyof typeof Su
 export const users = pgTable("users", {
   id: serial("id").primaryKey(),
   username: text("username").notNull().unique(),
-  password: text("password").notNull(),
+  // bcrypt hash for accounts created before Clerk. Null for accounts created
+  // through Clerk, which owns credentials now; kept (not erased) for migrated
+  // accounts until production cutover is confirmed.
+  password: text("password"),
+  // Clerk user ID (user_...). The one link between a Clerk identity and this
+  // row; every other table keys on users.id, so this maps every record to the
+  // Clerk user without rewriting foreign keys. Clerk's external_id holds users.id.
+  clerkUserId: text("clerk_user_id").unique(),
+  // Set when the Clerk user is deleted. The row and its bookings are kept;
+  // authMiddleware refuses deactivated accounts.
+  deactivatedAt: timestamp("deactivated_at"),
   email: text("email").notNull().unique(),
   emailVerified: boolean("email_verified").default(false),
   firstName: text("first_name"),
@@ -81,6 +91,7 @@ export const insertUserSchema = createInsertSchema(users).pick({
   hasFreeAccess: true,
   trialEndsAt: true,
   forcePasswordChange: true,
+  clerkUserId: true,
 });
 
 // Company model (formerly "Organization")

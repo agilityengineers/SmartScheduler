@@ -332,6 +332,12 @@ export class TeamSchedulingService {
     return slots;
   }
 
+  /** Drop users whose account has been deactivated (Clerk user deleted). */
+  private async withoutDeactivated(userIds: number[]): Promise<number[]> {
+    const users = await Promise.all(userIds.map((id) => storage.getUser(id)));
+    return userIds.filter((_, i) => users[i] && !users[i]!.deactivatedAt);
+  }
+
   /**
    * Assigns a team member to a booking using round-robin scheduling
    * @param teamId The team ID
@@ -360,6 +366,9 @@ export class TeamSchedulingService {
         console.log(`[TEAM_SCHEDULING] Using all team members: ${eligibleMembers.join(', ')}`);
       }
       
+      // Never assign a booking to a deactivated account.
+      eligibleMembers = await this.withoutDeactivated(eligibleMembers);
+
       if (eligibleMembers.length === 0) {
         throw new Error('No eligible team members found for assignment');
       }
@@ -417,16 +426,17 @@ export class TeamSchedulingService {
       return assignedMemberId;
     } catch (error) {
       console.error(`[TEAM_SCHEDULING] Error in round-robin assignment:`, error);
-      // Fallback to first team member or team owner
-      if (teamMemberIds.length > 0) {
-        return teamMemberIds[0];
+      // Fallback to the first active team member
+      const activeSpecified = await this.withoutDeactivated(teamMemberIds);
+      if (activeSpecified.length > 0) {
+        return activeSpecified[0];
       }
       
-      const team = await storage.getTeam(teamId);
       const teamMembers = await storage.getUsersByTeam(teamId);
+      const activeMembers = await this.withoutDeactivated(teamMembers.map((m) => m.id));
       
-      if (teamMembers.length > 0) {
-        return teamMembers[0].id;
+      if (activeMembers.length > 0) {
+        return activeMembers[0];
       }
       
       throw new Error('Could not assign team member: no team members found');

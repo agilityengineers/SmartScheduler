@@ -10,7 +10,7 @@ const router = Router();
  */
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     if (!userId) return res.status(401).json({ message: 'Not authenticated' });
 
     const forms = await storage.getRoutingForms(userId);
@@ -44,7 +44,7 @@ router.get('/:id', async (req: Request, res: Response) => {
  */
 router.post('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     if (!userId) return res.status(401).json({ message: 'Not authenticated' });
 
     const { title, slug, description } = req.body;

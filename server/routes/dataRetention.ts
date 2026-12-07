@@ -9,7 +9,7 @@ const router = Router();
  */
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
 
@@ -29,7 +29,7 @@ router.get('/', async (req: Request, res: Response) => {
  */
 router.post('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
 
@@ -109,7 +109,7 @@ router.post('/:id/run', async (req: Request, res: Response) => {
     const policyId = parseInt(req.params.id);
     const { dryRun } = req.body;
 
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (user?.role !== 'admin' && user?.role !== 'company_admin') {
       return res.status(403).json({ message: 'Insufficient permissions' });

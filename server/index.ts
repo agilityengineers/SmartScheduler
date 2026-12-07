@@ -18,6 +18,7 @@ import { calendarSyncService } from "./utils/calendarSyncService";
 import { workflowExecutionService } from "./utils/workflowExecutionService";
 import { domainMiddleware } from "./middleware/domainMiddleware";
 import { getAllPlatformOrigins } from "./utils/domainConfig";
+import { createClerkMiddleware, apiAuthGuard, isClerkConfigured } from "./auth/clerkAuth";
 
 // Suppress verbose console.log in production
 suppressVerboseLogging();
@@ -242,6 +243,16 @@ app.use((req, res, next) => {
   console.warn(`⚠️ CSRF: blocked ${req.method} ${req.path} from origin: ${origin}`);
   return res.status(403).json({ message: 'Cross-origin request blocked' });
 });
+
+// Authentication (Clerk). Clerk's middleware reads the session token on /api
+// requests only; apiAuthGuard then requires a signed-in user on every /api route
+// that is not explicitly public (PUBLIC_API_PREFIXES in server/auth/clerkAuth.ts).
+if (isProduction && !isClerkConfigured()) {
+  console.error('❌ FATAL: CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY are required in production');
+  process.exit(1);
+}
+app.use('/api', createClerkMiddleware(allowedOrigins));
+app.use(apiAuthGuard);
 
 // Domain detection middleware - tracks which domain the user entered through
 // Must be after session middleware since it stores entryDomain in session

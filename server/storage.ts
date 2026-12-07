@@ -45,6 +45,10 @@ export interface IStorage {
   getUser(id: number): Promise<User | undefined>;
   getUserByUsername(username: string): Promise<User | undefined>;
   getUserByEmail(email: string): Promise<User | undefined>;
+  /** The row linked to this Clerk user (users.clerk_user_id). */
+  getUserByClerkId(clerkUserId: string): Promise<User | undefined>;
+  /** Case-insensitive email match, for linking a Clerk identity to an existing account. */
+  getUserByEmailInsensitive(email: string): Promise<User | undefined>;
   createUser(user: InsertUser): Promise<User>;
   updateUser(id: number, user: Partial<User>): Promise<User | undefined>;
   deleteUser(id: number): Promise<boolean>;

@@ -209,13 +209,26 @@ export class MemStorage implements IStorage {
     return Array.from(this.users.values()).find((user) => user.email === email);
   }
   
+  async getUserByClerkId(clerkUserId: string): Promise<User | undefined> {
+    return Array.from(this.users.values()).find((user) => user.clerkUserId === clerkUserId);
+  }
+
+  async getUserByEmailInsensitive(email: string): Promise<User | undefined> {
+    const wanted = email.toLowerCase();
+    return Array.from(this.users.values())
+      .sort((a, b) => a.id - b.id)
+      .find((user) => user.email.toLowerCase() === wanted);
+  }
+
   async createUser(insertUser: InsertUser): Promise<User> {
     const id = this.userId++;
     
     const user: User = {
       id,
       username: insertUser.username,
-      password: insertUser.password,
+      password: insertUser.password ?? null,
+      clerkUserId: insertUser.clerkUserId ?? null,
+      deactivatedAt: null,
       email: insertUser.email,
       emailVerified: insertUser.emailVerified ?? false,
       firstName: insertUser.firstName ?? null,
@@ -592,6 +605,12 @@ export class MemStorage implements IStorage {
 
   async getBookingLinkBySlug(slug: string): Promise<BookingLink | undefined> {
     const [oldest] = await this.findBookingLinksBySlug(slug);
+    if (!oldest) return undefined;
+    // A deactivated owner's link stops resolving. Deliberately NOT falling
+    // through to the next-oldest link: that would send this URL's invitees to
+    // a different person who happens to use the same slug.
+    const owner = await this.getUser(oldest.userId);
+    if (owner?.deactivatedAt) return undefined;
     return oldest;
   }
 

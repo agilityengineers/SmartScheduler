@@ -11,7 +11,7 @@ const router = Router();
  */
 router.get('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
 
@@ -31,7 +31,7 @@ router.get('/', async (req: Request, res: Response) => {
  */
 router.post('/', async (req: Request, res: Response) => {
   try {
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
 
@@ -79,7 +79,7 @@ router.post('/:id/verify', async (req: Request, res: Response) => {
     const controlId = parseInt(req.params.id);
     if (isNaN(controlId)) return res.status(400).json({ message: 'Invalid domain control ID' });
 
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
 
@@ -139,7 +139,7 @@ router.put('/:id', async (req: Request, res: Response) => {
     const controlId = parseInt(req.params.id);
     if (isNaN(controlId)) return res.status(400).json({ message: 'Invalid domain control ID' });
 
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
 
@@ -170,7 +170,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
     const controlId = parseInt(req.params.id);
     if (isNaN(controlId)) return res.status(400).json({ message: 'Invalid domain control ID' });
 
-    const userId = (req.session as any)?.userId;
+    const userId = req.userId;
     const user = await storage.getUser(userId);
     if (!user?.organizationId) return res.status(400).json({ message: 'No organization' });
 

@@ -39,6 +39,9 @@ export async function initializeDatabase(): Promise<void> {
     // swap for databases created when the column carried a global UNIQUE.
     await scopeBookingLinkSlugToOwner();
 
+    // Clerk identity link (additive columns only; existing values untouched)
+    await linkUsersToClerk();
+
     // Initialize default data if needed
     await initDefaultData();
     
@@ -184,6 +187,35 @@ async function scopeBookingLinkSlugToOwner(): Promise<void> {
   }
 }
 
+/**
+ * Columns that link a users row to its Clerk identity. Additive only: no
+ * existing value changes, and organization_id / team_id stay as they are.
+ *
+ * - clerk_user_id: the Clerk user ID. Unique, nullable until the account is
+ *   migrated or first signs in through Clerk.
+ * - deactivated_at: set by the Clerk user.deleted webhook (soft delete).
+ * - password: nullable, because Clerk owns credentials for new accounts.
+ *
+ * Mirrors migrations/0009_link_users_to_clerk.sql.
+ */
+async function linkUsersToClerk(): Promise<void> {
+  try {
+    await db.execute(sql`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS clerk_user_id TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMP;
+      ALTER TABLE users ALTER COLUMN password DROP NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_clerk_user_id ON users(clerk_user_id);
+      CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email));
+    `);
+    console.log('✅ Users linked to Clerk (clerk_user_id, deactivated_at)');
+  } catch (error) {
+    // Unlike the index helpers above, this is required: authMiddleware reads
+    // clerk_user_id on every request, so a failure here must stop the boot.
+    console.error('❌ Error adding Clerk columns to users:', error);
+    throw error;
+  }
+}
+
 // Create tables in the database
 async function createTables(): Promise<void> {
   try {
@@ -193,7 +225,9 @@ async function createTables(): Promise<void> {
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         username TEXT NOT NULL UNIQUE,
-        password TEXT NOT NULL,
+        password TEXT,
+        clerk_user_id TEXT UNIQUE,
+        deactivated_at TIMESTAMP,
         email TEXT NOT NULL UNIQUE,
         email_verified BOOLEAN DEFAULT FALSE,
         display_name TEXT,

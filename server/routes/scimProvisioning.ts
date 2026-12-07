@@ -265,13 +265,33 @@ router.get('/v2/ServiceProviderConfig', (_req: Request, res: Response) => {
 });
 
 // ---- Admin endpoints for managing SCIM config (not SCIM standard) ----
+//
+// These were reachable without signing in, which let anyone mint a SCIM token
+// for any company. /api/scim/config is not on the public allowlist, so the
+// global Clerk guard requires a signed-in user; this requires the right role:
+// super-admin for any company, company admin for their own company only.
+
+function canManageScimFor(req: Request, organizationId: number): boolean {
+  if (req.userRole === 'admin') return true;
+  return req.userRole === 'company_admin' && req.organizationId === organizationId;
+}
+
+router.use('/config', (req: Request, res: Response, next: NextFunction) => {
+  if (!req.userId) return res.status(401).json({ message: 'Unauthorized: Please sign in' });
+  if (req.userRole !== 'admin' && req.userRole !== 'company_admin') {
+    return res.status(403).json({ message: 'Forbidden: Insufficient permissions' });
+  }
+  next();
+});
 
 /**
  * GET /config/:orgId - Get SCIM config for an org
  */
 router.get('/config/:orgId', async (req: Request, res: Response) => {
   try {
-    const config = await storage.getScimConfig(parseInt(req.params.orgId));
+    const orgId = parseInt(req.params.orgId);
+    if (!canManageScimFor(req, orgId)) return res.status(403).json({ message: 'Forbidden' });
+    const config = await storage.getScimConfig(orgId);
     if (!config) return res.status(404).json({ message: 'No SCIM config found' });
     // Mask the bearer token
     res.json({ ...config, bearerToken: config.bearerToken.substring(0, 8) + '...' });
@@ -285,7 +305,10 @@ router.get('/config/:orgId', async (req: Request, res: Response) => {
  */
 router.post('/config', async (req: Request, res: Response) => {
   try {
-    const { organizationId } = req.body;
+    const organizationId = Number(req.body?.organizationId);
+    if (!Number.isInteger(organizationId) || !canManageScimFor(req, organizationId)) {
+      return res.status(403).json({ message: 'Forbidden' });
+    }
     const existing = await storage.getScimConfig(organizationId);
     if (existing) return res.status(409).json({ message: 'SCIM config already exists for this org' });
 
@@ -308,7 +331,13 @@ router.post('/config', async (req: Request, res: Response) => {
  */
 router.delete('/config/:id', async (req: Request, res: Response) => {
   try {
-    await storage.deleteScimConfig(parseInt(req.params.id));
+    const configId = parseInt(req.params.id);
+    if (req.userRole !== 'admin') {
+      // Company admins may only delete their own company's config.
+      const own = req.organizationId ? await storage.getScimConfig(req.organizationId) : undefined;
+      if (!own || own.id !== configId) return res.status(403).json({ message: 'Forbidden' });
+    }
+    await storage.deleteScimConfig(configId);
     res.json({ message: 'SCIM config deleted' });
   } catch (error) {
     res.status(500).json({ message: 'Error deleting SCIM config' });

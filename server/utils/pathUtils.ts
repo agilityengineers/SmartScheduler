@@ -97,6 +97,14 @@ export interface ResolvedUserPath {
  * be redirected to /dr-nadine.richards/booking/... by the caller.
  */
 export async function resolveUserByPath(path: string): Promise<ResolvedUserPath | undefined> {
+  const resolved = await findUserByPath(path);
+  // A deactivated account (its Clerk user was deleted) has no public pages.
+  // Paths are still computed over every user so nobody else's path shifts.
+  if (resolved?.user.deactivatedAt) return undefined;
+  return resolved;
+}
+
+async function findUserByPath(path: string): Promise<ResolvedUserPath | undefined> {
   const wanted = path.trim().toLowerCase();
   if (!wanted) return undefined;
 

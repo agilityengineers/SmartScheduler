@@ -70,6 +70,18 @@ export class PostgresStorage implements IStorage {
     return results.length > 0 ? results[0] : undefined;
   }
 
+  async getUserByClerkId(clerkUserId: string): Promise<User | undefined> {
+    const results = await db.select().from(users).where(eq(users.clerkUserId, clerkUserId));
+    return results.length > 0 ? results[0] : undefined;
+  }
+
+  async getUserByEmailInsensitive(email: string): Promise<User | undefined> {
+    const results = await db.select().from(users)
+      .where(sql`LOWER(${users.email}) = LOWER(${email})`)
+      .orderBy(asc(users.id));
+    return results.length > 0 ? results[0] : undefined;
+  }
+
   async createUser(user: InsertUser): Promise<User> {
     const results = await db.insert(users).values(user).returning();
     return results[0];
@@ -416,6 +428,12 @@ export class PostgresStorage implements IStorage {
 
   async getBookingLinkBySlug(slug: string): Promise<BookingLink | undefined> {
     const [oldest] = await this.findBookingLinksBySlug(slug);
+    if (!oldest) return undefined;
+    // A deactivated owner's link stops resolving. Deliberately NOT falling
+    // through to the next-oldest link: that would send this URL's invitees to
+    // a different person who happens to use the same slug.
+    const owner = await this.getUser(oldest.userId);
+    if (owner?.deactivatedAt) return undefined;
     return oldest;
   }
 
