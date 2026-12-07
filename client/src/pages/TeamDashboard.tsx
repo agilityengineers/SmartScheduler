@@ -26,7 +26,7 @@ import { User, Event } from '@shared/schema';
 
 export default function TeamDashboard() {
   const [location, navigate] = useLocation();
-  const { user, team, organization, isTeamManager } = useUser();
+  const { user, team, organization, isTeamManager, loading: userLoading } = useUser();
   const { toast } = useToast();
   const [members, setMembers] = useState<User[]>([]);
   const [teamEvents, setTeamEvents] = useState<Event[]>([]);
@@ -41,12 +41,13 @@ export default function TeamDashboard() {
   // Determine if we're on the members page
   const isTeamMembersPage = location.includes('/members');
 
-  // Redirect if not team manager
+  // Redirect if not team manager - once we know who is signed in (see
+  // OrganizationDashboard: deciding earlier bounced a direct visit).
   useEffect(() => {
-    if (!isTeamManager) {
+    if (!userLoading && !isTeamManager) {
       navigate('/');
     }
-  }, [isTeamManager, navigate]);
+  }, [userLoading, isTeamManager, navigate]);
 
   // Fetch data
   const fetchData = async () => {

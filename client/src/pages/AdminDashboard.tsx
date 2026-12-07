@@ -140,7 +140,7 @@ export default function AdminDashboard() {
   }>({
     queryKey: ['/api/admin/counts'],
     queryFn: () => fetchJsonOrThrow('/api/admin/counts'),
-    enabled: activeTab === 'companies' || activeTab === 'teams',
+    enabled: (isAdmin || isCompanyAdmin) && (activeTab === 'companies' || activeTab === 'teams'),
     staleTime: 0,
   });
   // Loaded: the count (0 when the organization or team has none). Not loaded
@@ -1212,10 +1212,13 @@ export default function AdminDashboard() {
     }
   };
 
-  // Fetch data based on active tab and user role
+  // Fetch data based on active tab and user role - once the session has
+  // loaded. Fetching earlier asked for the platform-wide lists on behalf of a
+  // company admin whose role was not known yet, and got a 403 for it.
   useEffect(() => {
+    if (!user) return;
     fetchData();
-  }, [activeTab, isAdmin, isCompanyAdmin, user?.organizationId]);
+  }, [activeTab, isAdmin, isCompanyAdmin, user?.id, user?.organizationId]);
 
   // Handle loading state and non-admin users with a better UI
   if (!user) {

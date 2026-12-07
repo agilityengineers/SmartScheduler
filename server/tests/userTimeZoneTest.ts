@@ -46,6 +46,13 @@ async function errorOf(run: () => Promise<unknown>): Promise<string | null> {
 }
 
 async function main(): Promise<void> {
+  // The first half writes through `storage`, which must be the in-memory store.
+  if (process.env.USE_POSTGRES === 'true' || process.env.NODE_ENV === 'production') {
+    console.error('userTimeZoneTest writes through the storage layer; run it without USE_POSTGRES=true / NODE_ENV=production.');
+    process.exitCode = 2;
+    return;
+  }
+
   /* ------------------------------------------------------- resolving --- */
 
   console.log('which value is the user\'s timezone');

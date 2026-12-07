@@ -26,19 +26,21 @@ import { Team, User } from '@shared/schema';
 
 export default function OrganizationDashboard() {
   const [location, navigate] = useLocation();
-  const { user, organization, isCompanyAdmin } = useUser();
+  const { user, organization, isCompanyAdmin, loading: userLoading } = useUser();
   const { toast } = useToast();
   const [teams, setTeams] = useState<Team[]>([]);
   const [members, setMembers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAddMemberModal, setShowAddMemberModal] = useState(false);
 
-  // Redirect if not company admin
+  // Redirect if not company admin - once we know who is signed in. Deciding
+  // before the session had loaded sent company admins who opened this page
+  // directly (a bookmark, a refresh) back to the home screen.
   useEffect(() => {
-    if (!isCompanyAdmin) {
+    if (!userLoading && !isCompanyAdmin) {
       navigate('/');
     }
-  }, [isCompanyAdmin, navigate]);
+  }, [userLoading, isCompanyAdmin, navigate]);
 
   // Fetch data
   const fetchData = async () => {

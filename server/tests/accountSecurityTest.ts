@@ -348,6 +348,15 @@ async function deletionInPostgres(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // Parts 1-3 create accounts and disable seed accounts through `storage`.
+  // That has to be the in-memory store: with USE_POSTGRES=true or
+  // NODE_ENV=production it would be the real database.
+  if (process.env.USE_POSTGRES === 'true' || process.env.NODE_ENV === 'production') {
+    console.error('accountSecurityTest writes through the storage layer; run it without USE_POSTGRES=true / NODE_ENV=production.');
+    process.exitCode = 2;
+    return;
+  }
+
   await seedAccounts();
   await autoLoginLinks();
   await deletionInMemory();

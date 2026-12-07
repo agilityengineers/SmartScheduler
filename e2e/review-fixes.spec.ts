@@ -168,3 +168,36 @@ test.describe('review fixes', () => {
     await expect(page.getByTestId('error-state')).toHaveCount(0);
   });
 });
+
+/**
+ * Found while checking the non-admin roles: a company admin or team manager
+ * who opened their dashboard directly (a bookmark, a refresh) was sent to the
+ * home screen, because the page decided "not allowed" before the session had
+ * loaded.
+ */
+for (const { who, path: dashboardPath, heading } of [
+  { who: 'companyAdmin' as const, path: '/organization', heading: /organization/i },
+  { who: 'teamManager' as const, path: '/team', heading: /team/i },
+]) {
+  test.describe(`${who} dashboard deep link`, () => {
+    const sessionFile = path.join(os.tmpdir(), `review-fixes-${who}-${process.pid}.json`);
+    test.use({ storageState: sessionFile });
+
+    test.beforeAll(async ({ playwright, baseURL }) => {
+      const { username, password } = TEST_USERS[who];
+      const api = await playwright.request.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
+      const response = await api.post('/api/login', { data: { username, password } });
+      expect(response.ok(), `sign in as ${username} (HTTP ${response.status()})`).toBeTruthy();
+      await api.storageState({ path: sessionFile });
+      await api.dispose();
+    });
+
+    test(`opening ${dashboardPath} directly stays on ${dashboardPath}`, async ({ page }) => {
+      await page.goto(dashboardPath);
+      await expect(page.getByRole('heading', { name: heading }).first()).toBeVisible();
+      // Give a wrong redirect time to happen before checking where we are.
+      await page.waitForLoadState('networkidle');
+      expect(new URL(page.url()).pathname).toBe(dashboardPath);
+    });
+  });
+}

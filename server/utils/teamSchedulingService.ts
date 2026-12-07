@@ -437,12 +437,12 @@ export class TeamSchedulingService {
    * @returns Array of booking links for the team
    */
   private async getTeamBookingLinks(teamId: number): Promise<BookingLink[]> {
-    // This would be better as a direct database query but we'll work with the existing storage API
-    const allBookingLinks = await storage.getBookingLinks(-1); // This would need to be enhanced to get all booking links
-    
-    return allBookingLinks.filter(link => 
-      link.isTeamBooking && link.teamId === teamId
-    );
+    // The team's own links. This used to ask for the links of user -1, which
+    // nobody is, so the tally below was always empty and round-robin handed
+    // every booking to the first member on the list.
+    const teamLinks = await storage.getBookingLinksByTeamId(teamId);
+
+    return teamLinks.filter(link => link.isTeamBooking && link.teamId === teamId);
   }
 
   /**
