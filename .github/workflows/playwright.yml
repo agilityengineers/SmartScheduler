@@ -39,6 +39,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Hard gate: the SQL that builds a fresh database (server/bootstrapSchema.ts)
+      # is generated from shared/schema.ts. Fails when the schema changed and the
+      # file was not regenerated. Needs no database.
+      - name: Bootstrap schema is in sync
+        run: npx tsx server/scripts/generateBootstrapSchema.ts --check
+
       # Type check. Non-blocking for now: the repo has a set of pre-existing type
       # errors (schema drift in memStorage and standalone test scripts) that are
       # tracked for burn-down. This step surfaces regressions without failing CI.
