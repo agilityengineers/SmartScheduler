@@ -2,6 +2,7 @@ import { Event } from '@shared/schema';
 import { storage } from '../storage';
 import { emailService } from './emailService';
 import { pool } from '../db';
+import { BOOTSTRAP_LAZY_TABLE_STATEMENTS } from '../bootstrapSchema';
 
 export interface ReminderOptions {
   userId: number;
@@ -17,21 +18,16 @@ export interface ReminderOptions {
 const usePostgres = () =>
   process.env.USE_POSTGRES === 'true' || process.env.NODE_ENV === 'production';
 
+// The table is declared in shared/schema.ts and this runs the CREATE TABLE
+// generated from that declaration — do not hand-write the SQL here. A table the
+// schema does not know about is one `npm run db:push` DROPs, along with every
+// reminder still waiting in it. A fresh database already has the table from
+// boot; this is what brings it to a database deployed without a push.
 let tableReady: Promise<void> | null = null;
 function ensureTable(): Promise<void> {
   if (!tableReady) {
     tableReady = pool
-      .query(
-        `CREATE TABLE IF NOT EXISTS scheduled_reminders (
-           id serial PRIMARY KEY,
-           event_id integer NOT NULL,
-           minutes_before integer NOT NULL,
-           fire_at timestamptz NOT NULL,
-           status text NOT NULL DEFAULT 'pending',
-           created_at timestamptz NOT NULL DEFAULT now(),
-           UNIQUE (event_id, minutes_before)
-         )`
-      )
+      .query(BOOTSTRAP_LAZY_TABLE_STATEMENTS.scheduled_reminders)
       .then(() => undefined)
       .catch((err) => {
         tableReady = null;

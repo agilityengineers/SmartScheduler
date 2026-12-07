@@ -1,4 +1,4 @@
-import { pgTable, text, varchar, serial, integer, boolean, timestamp, jsonb, json, real, date, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, serial, integer, boolean, timestamp, jsonb, json, real, date, index, uniqueIndex, unique } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -7,6 +7,57 @@ export const session = pgTable("session", {
   sid: varchar("sid").primaryKey(),
   sess: json("sess").notNull(),
   expire: timestamp("expire", { precision: 6 }).notNull(),
+});
+
+// ---------------------------------------------------------------------------
+// Infrastructure tables the server reads and writes with raw SQL (no Drizzle
+// queries, so no insert schemas or types). They are declared here for one
+// reason: `npm run db:push` DROPs any table this file does not know about, and
+// these hold live state — queued reminders, queued workflow steps, rate-limit
+// counters.
+//
+// Each used to be created by a hand-written CREATE TABLE in the service that
+// owns it. Those services now run the statement GENERATED from the declaration
+// below (BOOTSTRAP_LAZY_TABLE_STATEMENTS in server/bootstrapSchema.ts), so the
+// two cannot disagree.
+//
+// Databases created before that have the hand-written shape, and a declaration
+// that differs from it makes db:push ALTER the live table. Two details to keep:
+//   - timestamps are `timestamptz`  → { withTimezone: true }
+//   - the UNIQUE was named by Postgres (`<table>_<col>_<col>_key`), not by
+//     drizzle (`…_unique`) → unique("<that exact name>")
+// ---------------------------------------------------------------------------
+
+// Event reminders waiting to be sent. Owner: server/utils/reminderService.ts.
+export const scheduledReminders = pgTable("scheduled_reminders", {
+  id: serial("id").primaryKey(),
+  eventId: integer("event_id").notNull(),
+  minutesBefore: integer("minutes_before").notNull(),
+  fireAt: timestamp("fire_at", { withTimezone: true }).notNull(),
+  status: text("status").notNull().default("pending"), // pending, sent
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique("scheduled_reminders_event_id_minutes_before_key").on(table.eventId, table.minutesBefore),
+]);
+
+// Workflow steps paused on a delay. Owner: server/utils/workflowExecutionService.ts.
+export const workflowDelayedSteps = pgTable("workflow_delayed_steps", {
+  id: serial("id").primaryKey(),
+  executionId: integer("execution_id").notNull(),
+  stepId: integer("step_id").notNull(),
+  delayMinutes: integer("delay_minutes").notNull(),
+  fireAt: timestamp("fire_at", { withTimezone: true }).notNull(),
+  status: text("status").notNull().default("pending"), // pending, done
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique("workflow_delayed_steps_execution_id_step_id_key").on(table.executionId, table.stepId),
+]);
+
+// Rate-limit counters shared across instances. Owner: server/utils/pgRateLimitStore.ts.
+export const rateLimitHits = pgTable("rate_limit_hits", {
+  key: text("key").primaryKey(),
+  hits: integer("hits").notNull().default(0),
+  resetAt: timestamp("reset_at", { withTimezone: true }).notNull(),
 });
 
 // Define user roles as an enum for type safety

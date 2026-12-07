@@ -1,6 +1,7 @@
 import { storage } from '../storage';
 import { emailService } from './emailService';
 import { pool } from '../db';
+import { BOOTSTRAP_LAZY_TABLE_STATEMENTS } from '../bootstrapSchema';
 import twilio from 'twilio';
 import type { Workflow, WorkflowStep, WorkflowExecution, InsertWorkflowExecution, InsertWorkflowStepExecution } from '@shared/schema';
 
@@ -10,22 +11,16 @@ import type { Workflow, WorkflowStep, WorkflowExecution, InsertWorkflowExecution
 const usePostgres = () =>
   process.env.USE_POSTGRES === 'true' || process.env.NODE_ENV === 'production';
 
+// The table is declared in shared/schema.ts and this runs the CREATE TABLE
+// generated from that declaration — do not hand-write the SQL here. A table the
+// schema does not know about is one `npm run db:push` DROPs, along with every
+// delayed step still waiting in it. A fresh database already has the table from
+// boot; this is what brings it to a database deployed without a push.
 let delayTableReady: Promise<void> | null = null;
 function ensureDelayTable(): Promise<void> {
   if (!delayTableReady) {
     delayTableReady = pool
-      .query(
-        `CREATE TABLE IF NOT EXISTS workflow_delayed_steps (
-           id serial PRIMARY KEY,
-           execution_id integer NOT NULL,
-           step_id integer NOT NULL,
-           delay_minutes integer NOT NULL,
-           fire_at timestamptz NOT NULL,
-           status text NOT NULL DEFAULT 'pending',
-           created_at timestamptz NOT NULL DEFAULT now(),
-           UNIQUE (execution_id, step_id)
-         )`
-      )
+      .query(BOOTSTRAP_LAZY_TABLE_STATEMENTS.workflow_delayed_steps)
       .then(() => undefined)
       .catch((err) => {
         delayTableReady = null;

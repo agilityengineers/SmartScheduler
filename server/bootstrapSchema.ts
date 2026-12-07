@@ -7,7 +7,7 @@
 //
 // CI runs the same command with --check and fails if this file is stale.
 
-export const BOOTSTRAP_TABLE_COUNT = 39;
+export const BOOTSTRAP_TABLE_COUNT = 42;
 
 export const BOOTSTRAP_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS "appointments" (
@@ -376,6 +376,12 @@ CREATE TABLE IF NOT EXISTS "payment_methods" (
 	CONSTRAINT "payment_methods_stripe_payment_method_id_unique" UNIQUE("stripe_payment_method_id")
 );
 
+CREATE TABLE IF NOT EXISTS "rate_limit_hits" (
+	"key" text PRIMARY KEY NOT NULL,
+	"hits" integer DEFAULT 0 NOT NULL,
+	"reset_at" timestamp with time zone NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS "routing_form_questions" (
 	"id" serial PRIMARY KEY NOT NULL,
 	"routing_form_id" integer NOT NULL,
@@ -421,6 +427,16 @@ CREATE TABLE IF NOT EXISTS "routing_forms" (
 	"created_at" timestamp DEFAULT now(),
 	"updated_at" timestamp DEFAULT now(),
 	CONSTRAINT "routing_forms_slug_unique" UNIQUE("slug")
+);
+
+CREATE TABLE IF NOT EXISTS "scheduled_reminders" (
+	"id" serial PRIMARY KEY NOT NULL,
+	"event_id" integer NOT NULL,
+	"minutes_before" integer NOT NULL,
+	"fire_at" timestamp with time zone NOT NULL,
+	"status" text DEFAULT 'pending' NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "scheduled_reminders_event_id_minutes_before_key" UNIQUE("event_id","minutes_before")
 );
 
 CREATE TABLE IF NOT EXISTS "scim_configs" (
@@ -585,6 +601,17 @@ CREATE TABLE IF NOT EXISTS "webhook_logs" (
 	"created_at" timestamp DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS "workflow_delayed_steps" (
+	"id" serial PRIMARY KEY NOT NULL,
+	"execution_id" integer NOT NULL,
+	"step_id" integer NOT NULL,
+	"delay_minutes" integer NOT NULL,
+	"fire_at" timestamp with time zone NOT NULL,
+	"status" text DEFAULT 'pending' NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "workflow_delayed_steps_execution_id_step_id_key" UNIQUE("execution_id","step_id")
+);
+
 CREATE TABLE IF NOT EXISTS "workflow_executions" (
 	"id" serial PRIMARY KEY NOT NULL,
 	"workflow_id" integer NOT NULL,
@@ -704,3 +731,32 @@ export const BOOTSTRAP_INDEX_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS "idx_users_email" ON "users" USING btree ("email");`,
   `CREATE INDEX IF NOT EXISTS "idx_users_role" ON "users" USING btree ("role");`,
 ];
+
+// CREATE TABLE for the tables a service makes on first use (its ensure…() helper)
+// instead of at boot — the same statements as above, by table name.
+export const BOOTSTRAP_LAZY_TABLE_STATEMENTS = {
+  rate_limit_hits: `CREATE TABLE IF NOT EXISTS "rate_limit_hits" (
+	"key" text PRIMARY KEY NOT NULL,
+	"hits" integer DEFAULT 0 NOT NULL,
+	"reset_at" timestamp with time zone NOT NULL
+);`,
+  scheduled_reminders: `CREATE TABLE IF NOT EXISTS "scheduled_reminders" (
+	"id" serial PRIMARY KEY NOT NULL,
+	"event_id" integer NOT NULL,
+	"minutes_before" integer NOT NULL,
+	"fire_at" timestamp with time zone NOT NULL,
+	"status" text DEFAULT 'pending' NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "scheduled_reminders_event_id_minutes_before_key" UNIQUE("event_id","minutes_before")
+);`,
+  workflow_delayed_steps: `CREATE TABLE IF NOT EXISTS "workflow_delayed_steps" (
+	"id" serial PRIMARY KEY NOT NULL,
+	"execution_id" integer NOT NULL,
+	"step_id" integer NOT NULL,
+	"delay_minutes" integer NOT NULL,
+	"fire_at" timestamp with time zone NOT NULL,
+	"status" text DEFAULT 'pending' NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "workflow_delayed_steps_execution_id_step_id_key" UNIQUE("execution_id","step_id")
+);`,
+} as const;

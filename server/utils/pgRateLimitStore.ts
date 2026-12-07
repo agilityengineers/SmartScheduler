@@ -1,5 +1,6 @@
 import type { Store, Options, IncrementResponse } from 'express-rate-limit';
 import { pool } from '../db';
+import { BOOTSTRAP_LAZY_TABLE_STATEMENTS } from '../bootstrapSchema';
 
 /**
  * A Postgres-backed store for express-rate-limit.
@@ -16,17 +17,16 @@ import { pool } from '../db';
 
 // Ensure the backing table exists exactly once per process. On failure the
 // promise is cleared so a later request can retry rather than caching the error.
+//
+// The table is declared in shared/schema.ts and this runs the CREATE TABLE
+// generated from that declaration — do not hand-write the SQL here. A table the
+// schema does not know about is one `npm run db:push` DROPs, and with it every
+// counter (every limit resets, and requests error until the next restart).
 let tableReady: Promise<void> | null = null;
 function ensureTable(): Promise<void> {
   if (!tableReady) {
     tableReady = pool
-      .query(
-        `CREATE TABLE IF NOT EXISTS rate_limit_hits (
-           key text PRIMARY KEY,
-           hits integer NOT NULL DEFAULT 0,
-           reset_at timestamptz NOT NULL
-         )`
-      )
+      .query(BOOTSTRAP_LAZY_TABLE_STATEMENTS.rate_limit_hits)
       .then(() => undefined)
       .catch((err) => {
         tableReady = null;

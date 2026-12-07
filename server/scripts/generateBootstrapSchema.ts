@@ -27,6 +27,15 @@ const OUTPUT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bo
 const COMMAND = 'tsx server/scripts/generateBootstrapSchema.ts';
 
 /**
+ * Tables a service creates on first use rather than at boot (its own
+ * `ensure…()` helper), so they also reach a database that was deployed without
+ * a push. Each gets its CREATE TABLE exported by name, and the helper runs that
+ * instead of a hand-written copy — a copy the schema does not know about is a
+ * table `npm run db:push` DROPs, queued rows and all.
+ */
+const LAZY_TABLES = ['rate_limit_hits', 'scheduled_reminders', 'workflow_delayed_steps'] as const;
+
+/**
  * The bootstrap only runs on an empty database, but `session` may already have
  * been created by connect-pg-simple, so every statement must tolerate its
  * target existing. A statement kind we do not know how to make tolerant is an
@@ -72,6 +81,17 @@ async function render(): Promise<string> {
   // migration step (see scopeBookingLinkSlugToOwner), so they are left out.
   const indexStatements = idempotent.filter((s) => s.startsWith('CREATE INDEX IF NOT EXISTS '));
 
+  const lazyTableStatements = LAZY_TABLES.map((table) => {
+    const statement = idempotent.find((s) => s.startsWith(`CREATE TABLE IF NOT EXISTS "${table}" (`));
+    if (!statement) {
+      throw new Error(
+        `generateBootstrapSchema: "${table}" is created on first use by a service but is not ` +
+        `declared in shared/schema.ts. Declare it there (or drop it from LAZY_TABLES).`
+      );
+    }
+    return { table, statement };
+  });
+
   return [
     '// GENERATED FILE — do not edit by hand.',
     '//',
@@ -91,6 +111,14 @@ async function render(): Promise<string> {
     'export const BOOTSTRAP_INDEX_STATEMENTS: readonly string[] = [',
     ...indexStatements.map((s) => `  \`${escapeForTemplateLiteral(s)}\`,`),
     '];',
+    '',
+    '// CREATE TABLE for the tables a service makes on first use (its ensure…() helper)',
+    '// instead of at boot — the same statements as above, by table name.',
+    'export const BOOTSTRAP_LAZY_TABLE_STATEMENTS = {',
+    ...lazyTableStatements.map(
+      ({ table, statement }) => `  ${table}: \`${escapeForTemplateLiteral(statement)}\`,`
+    ),
+    '} as const;',
     '',
   ].join('\n');
 }
