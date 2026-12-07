@@ -103,16 +103,16 @@ export default function Sidebar({ onCreateEvent, className = '' }: SidebarProps)
             {/* Main Navigation - Calendly Style */}
             <li>
               <Link
-                href="/"
+                href="/booking"
                 className={`flex items-center gap-3 px-4 py-2.5 mx-2 rounded-lg transition-colors ${
                   location === '/' || location === '/booking'
                     ? 'bg-primary/10 text-primary font-medium'
                     : 'text-neutral-700 dark:text-slate-300 hover:bg-neutral-100 dark:hover:bg-slate-800'
                 }`}
-                title="Scheduling"
+                title="Booking Links"
               >
                 <LinkIcon className="h-5 w-5 flex-shrink-0" />
-                {!isCollapsed && <span>Scheduling</span>}
+                {!isCollapsed && <span>Booking Links</span>}
               </Link>
             </li>
             <li>

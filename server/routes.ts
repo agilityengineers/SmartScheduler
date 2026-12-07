@@ -76,6 +76,8 @@ import bookingPaymentRoutes from './routes/bookingPayment';
 import managedEventsRoutes from './routes/managedEvents';
 import managedWorkflowsRoutes from './routes/managedWorkflows';
 import auditLogRoutes from './routes/auditLog';
+import { locationError, locationErrorForUpdate } from '@shared/bookingLinkRules';
+import adminCountsRoutes from './routes/adminCounts';
 import scimRoutes from './routes/scimProvisioning';
 import domainControlRoutes from './routes/domainControl';
 import dataRetentionRoutes from './routes/dataRetention';
@@ -5126,6 +5128,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (existingLink) {
         return res.status(400).json({ message: slugInUseMessage(bookingLinkData.slug, existingLink) });
       }
+
+      // An in-person meeting has to say where.
+      const missingLocation = locationError(bookingLinkData.meetingType, bookingLinkData.location);
+      if (missingLocation) {
+        return res.status(400).json({ message: missingLocation, field: 'location' });
+      }
       
       // If this is a team booking link, validate team related data
       if (bookingLinkData.isTeamBooking) {
@@ -5242,6 +5250,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
       
+      // An in-person meeting has to say where (checked when the request
+      // changes the meeting type or the location).
+      const missingLocation = locationErrorForUpdate(bookingLink, req.body ?? {});
+      if (missingLocation) {
+        return res.status(400).json({ message: missingLocation, field: 'location' });
+      }
+
       // Validate meeting type against available integrations using effective values
       const effectiveMeetingType = req.body.meetingType ?? bookingLink.meetingType;
       const effectiveAutoMeet = req.body.autoCreateMeetLink ?? bookingLink.autoCreateMeetLink;
@@ -8459,6 +8474,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use('/api/admin/invitations', authMiddleware, adminOnly, invitationsRoutes.admin);  // Admin: invite management
   app.use('/api/admin/accounts', authMiddleware, adminOnly, accountAccessRoutes);  // Admin: disable/enable sign-in, seed account audit
   app.use('/api/admin/booking-links', authMiddleware, adminOnly, adminBookingLinksRoutes);  // Admin: find and release slugs across accounts
+  app.use('/api/admin/counts', authMiddleware, adminCountsRoutes);  // Admin: team/user counts per organization, members per team
 
   // ====== Email Template Management Routes ======
 

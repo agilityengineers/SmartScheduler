@@ -43,7 +43,7 @@ export default function NavigationDrawer({ open, onOpenChange }: NavigationDrawe
   };
 
   const navItems = [
-    { href: '/', label: 'Scheduling', icon: LinkIcon, match: ['/', '/booking'] },
+    { href: '/booking', label: 'Booking Links', icon: LinkIcon, match: ['/', '/booking'] },
     { href: '/events', label: 'Meetings', icon: CalendarIcon, match: ['/events'] },
     { href: '/availability', label: 'Availability', icon: Clock, match: ['/availability'] },
     { href: '/contacts', label: 'Contacts', icon: Users, match: ['/contacts'] },

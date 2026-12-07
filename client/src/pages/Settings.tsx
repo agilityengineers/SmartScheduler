@@ -6,7 +6,7 @@ import Footer from '@/components/layout/Footer';
 import CreateEventModal from '@/components/calendar/CreateEventModal';
 import ReminderSettings from '@/components/settings/ReminderSettings';
 import PrivacySettings from '@/components/settings/PrivacySettings';
-import EmailTester from '@/components/settings/EmailTester';
+import NotificationPreferences from '@/components/settings/NotificationPreferences';
 import { EmailTemplates } from '@/components/settings/EmailTemplates';
 import { WebhookIntegrations } from '@/components/settings/WebhookIntegrations';
 import OutOfOfficeSettings from '@/components/settings/OutOfOfficeSettings';
@@ -42,12 +42,10 @@ export default function Settings() {
                 <TabsTrigger value="reminders" className="whitespace-nowrap">Reminders</TabsTrigger>
                 <TabsTrigger value="privacy" className="whitespace-nowrap">Privacy</TabsTrigger>
                 <TabsTrigger value="integrations" className="whitespace-nowrap">Webhooks</TabsTrigger>
+                <TabsTrigger value="notifications" className="whitespace-nowrap">Notifications</TabsTrigger>
                 <TabsTrigger value="out-of-office" className="whitespace-nowrap">Out of Office</TabsTrigger>
                 {isAdmin && (
-                  <>
-                    <TabsTrigger value="notifications" className="whitespace-nowrap">Notifications</TabsTrigger>
-                    <TabsTrigger value="email-templates" className="whitespace-nowrap">Templates</TabsTrigger>
-                  </>
+                  <TabsTrigger value="email-templates" className="whitespace-nowrap">Templates</TabsTrigger>
                 )}
               </TabsList>
 
@@ -67,20 +65,16 @@ export default function Settings() {
                 <OutOfOfficeSettings />
               </TabsContent>
               
+              {/* Everyone's notification preferences. The Email Service Tester
+                  that used to be here is an admin tool: Admin > Email. */}
+              <TabsContent value="notifications">
+                <NotificationPreferences />
+              </TabsContent>
+
               {isAdmin && (
-                <>
-                  <TabsContent value="notifications">
-                    <div className="grid md:grid-cols-2 gap-8">
-                      <div>
-                        <EmailTester />
-                      </div>
-                    </div>
-                  </TabsContent>
-                  
-                  <TabsContent value="email-templates">
-                    <EmailTemplates />
-                  </TabsContent>
-                </>
+                <TabsContent value="email-templates">
+                  <EmailTemplates />
+                </TabsContent>
               )}
             </Tabs>
           </div>

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useMutation } from '@tanstack/react-query';
 import { apiRequest, queryClient } from '@/lib/queryClient';
+import { ErrorState } from '@/components/ui/error-state';
 import { useToast } from '@/hooks/use-toast';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -30,9 +31,10 @@ export default function OutOfOfficeSettings() {
   const [message, setMessage] = useState('');
   const [redirectSlug, setRedirectSlug] = useState('');
 
-  const { data: entries = [], isLoading } = useQuery<OutOfOfficeEntry[]>({
+  const entriesQuery = useQuery<OutOfOfficeEntry[]>({
     queryKey: ['/api/out-of-office'],
   });
+  const { data: entries = [], isLoading } = entriesQuery;
 
   const createMutation = useMutation({
     mutationFn: async (data: any) => {
@@ -102,7 +104,16 @@ export default function OutOfOfficeSettings() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {isLoading ? (
+        {entriesQuery.isError ? (
+          // A failed or timed-out request reads as a failure, not as "no entries".
+          <ErrorState
+            compact
+            what="your out-of-office entries"
+            error={entriesQuery.error}
+            onRetry={() => entriesQuery.refetch()}
+            isRetrying={entriesQuery.isFetching}
+          />
+        ) : isLoading ? (
           <p className="text-sm text-muted-foreground">Loading...</p>
         ) : entries.length === 0 && !showForm ? (
           <p className="text-sm text-muted-foreground">No out-of-office entries configured.</p>

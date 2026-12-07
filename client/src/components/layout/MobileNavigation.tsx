@@ -10,9 +10,9 @@ export default function MobileNavigation({ onCreateEventClick }: MobileNavigatio
 
   return (
     <nav className="md:hidden fixed bottom-0 left-0 right-0 flex items-center justify-around border-t border-neutral-200 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 dark:border-slate-700 z-50 shadow-lg">
-      {/* Scheduling */}
+      {/* Booking Links */}
       <Link
-        href="/"
+        href="/booking"
         className={`flex flex-col items-center min-w-[48px] min-h-[48px] justify-center px-2 ${
           location === '/' || location === '/booking'
             ? 'text-primary'
@@ -20,7 +20,7 @@ export default function MobileNavigation({ onCreateEventClick }: MobileNavigatio
         }`}
       >
         <LinkIcon className="h-5 w-5" />
-        <span className="text-[10px] mt-0.5 leading-tight">Schedule</span>
+        <span className="text-[10px] mt-0.5 leading-tight">Links</span>
       </Link>
 
       {/* Meetings */}

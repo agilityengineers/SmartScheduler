@@ -5,6 +5,10 @@ import { useToast } from '@/hooks/use-toast';
 import AppHeader from '@/components/layout/AppHeader';
 import Sidebar from '@/components/layout/Sidebar';
 import EnterpriseSettings from '@/components/admin/EnterpriseSettings';
+import { useQuery } from '@tanstack/react-query';
+import { fetchJsonOrThrow } from '@/lib/loadState';
+import { queryClient } from '@/lib/queryClient';
+import EmailTester from '@/components/settings/EmailTester';
 import {
   Tabs,
   TabsContent,
@@ -44,7 +48,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { PlusCircle, Pencil, Trash2, Users, Building, UserPlus, CreditCard, Shield, Settings, Globe, Clock, Key, Mail, RefreshCw, Search, Link2, Copy, Check, Lock, LockOpen } from 'lucide-react';
+import { PlusCircle, Pencil, Trash2, Users, Building, UserPlus, CreditCard, Shield, Settings, Globe, Clock, Key, Mail, RefreshCw, Search, Link2, Copy, Check, Lock, LockOpen, Send } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { Checkbox } from '@/components/ui/checkbox';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -118,14 +122,31 @@ export default function AdminDashboard() {
   const [companies, setCompanies] = useState<Company[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
 
-  const resolveTab = (tab?: string): 'users' | 'companies' | 'teams' | 'audit' | 'enterprise' | 'login-links' | 'invitations' | 'booking-links' => {
+  const resolveTab = (tab?: string): 'users' | 'companies' | 'teams' | 'audit' | 'enterprise' | 'login-links' | 'invitations' | 'booking-links' | 'email' => {
     if (tab === 'organizations' || tab === 'companies') return 'companies';
-    if (tab === 'teams' || tab === 'audit' || tab === 'enterprise' || tab === 'login-links' || tab === 'invitations' || tab === 'booking-links') return tab;
+    if (tab === 'teams' || tab === 'audit' || tab === 'enterprise' || tab === 'login-links' || tab === 'invitations' || tab === 'booking-links' || tab === 'email') return tab;
     if (tab === 'users') return 'users';
     return 'users';
   };
 
   const activeTab = resolveTab(params.tab);
+
+  // Teams and users per organization, members per team. These columns used to
+  // be the literal 0. Refetched whenever one of those two tabs is opened, and
+  // after anything that moves people or teams around.
+  const { data: membershipCounts, isError: membershipCountsFailed } = useQuery<{
+    organizations: Record<number, { teams: number; users: number }>;
+    teams: Record<number, { members: number }>;
+  }>({
+    queryKey: ['/api/admin/counts'],
+    queryFn: () => fetchJsonOrThrow('/api/admin/counts'),
+    enabled: activeTab === 'companies' || activeTab === 'teams',
+    staleTime: 0,
+  });
+  // Loaded: the count (0 when the organization or team has none). Not loaded
+  // or failed: a dash, never a zero that looks like an answer.
+  const countCell = (value: number | undefined) =>
+    membershipCounts && !membershipCountsFailed ? value ?? 0 : '\u2014';
   const [loading, setLoading] = useState(true);
 
   // Dialog states
@@ -337,6 +358,8 @@ export default function AdminDashboard() {
 
   const fetchData = async () => {
     setLoading(true);
+    // Whatever prompted the reload may have moved people or teams around.
+    queryClient.invalidateQueries({ queryKey: ['/api/admin/counts'] });
     try {
       if (activeTab === 'users') {
         // COMPANY_ADMIN uses org-scoped endpoint, ADMIN uses global endpoint
@@ -1272,8 +1295,10 @@ export default function AdminDashboard() {
             </Link>
           </div>
 
-          <Tabs value={activeTab} onValueChange={(value: string) => { const pathMap: Record<string, string> = { users: '/admin/users', companies: '/admin/organizations', teams: '/admin/teams', audit: '/admin/audit', enterprise: '/admin/enterprise', 'login-links': '/admin/login-links', invitations: '/admin/invitations', 'booking-links': '/admin/booking-links' }; navigate(pathMap[value] || '/admin', { replace: true }); }} className="w-full">
-            <TabsList className="mb-8">
+          <Tabs value={activeTab} onValueChange={(value: string) => { const pathMap: Record<string, string> = { users: '/admin/users', companies: '/admin/organizations', teams: '/admin/teams', audit: '/admin/audit', enterprise: '/admin/enterprise', 'login-links': '/admin/login-links', invitations: '/admin/invitations', 'booking-links': '/admin/booking-links', email: '/admin/email' }; navigate(pathMap[value] || '/admin', { replace: true }); }} className="w-full">
+            {/* Wraps onto a second row rather than running off the screen: nine
+                tabs do not fit on one line at laptop widths. */}
+            <TabsList className="mb-8 flex flex-wrap h-auto justify-start gap-1 max-w-full">
               <TabsTrigger value="users" className="flex items-center gap-2">
                 <Users className="h-4 w-4" />
                 <span>Users</span>
@@ -1322,6 +1347,13 @@ export default function AdminDashboard() {
                   <Globe className="h-4 w-4" />
                   <span className="hidden sm:inline">Booking Links</span>
                   <span className="sm:hidden">Slugs</span>
+                </TabsTrigger>
+              )}
+              {/* Email tab (delivery test) is only visible to ADMIN */}
+              {isAdmin && (
+                <TabsTrigger value="email" className="flex items-center gap-2">
+                  <Send className="h-4 w-4" />
+                  <span>Email</span>
                 </TabsTrigger>
               )}
             </TabsList>
@@ -1612,8 +1644,8 @@ export default function AdminDashboard() {
                           <TableRow key={org.id}>
                             <TableCell>{org.id}</TableCell>
                             <TableCell>{org.name}</TableCell>
-                            <TableCell>0</TableCell>
-                            <TableCell>0</TableCell>
+                            <TableCell data-testid={`org-${org.id}-teams`}>{countCell(membershipCounts?.organizations[org.id]?.teams)}</TableCell>
+                            <TableCell data-testid={`org-${org.id}-users`}>{countCell(membershipCounts?.organizations[org.id]?.users)}</TableCell>
                             <TableCell className="text-right">
                               <div className="flex justify-end gap-2">
                                 <Button 
@@ -1729,7 +1761,7 @@ export default function AdminDashboard() {
                             <TableCell>
                               {companies.find(o => o.id === team.organizationId)?.name || team.organizationId}
                             </TableCell>
-                            <TableCell>0</TableCell>
+                            <TableCell data-testid={`team-${team.id}-members`}>{countCell(membershipCounts?.teams[team.id]?.members)}</TableCell>
                             <TableCell className="text-right">
                               <div className="flex justify-end gap-2">
                                 <Button 
@@ -1776,6 +1808,18 @@ export default function AdminDashboard() {
             {isAdmin && (
               <TabsContent value="enterprise" className="space-y-6">
                 <EnterpriseSettings />
+              </TabsContent>
+            )}
+
+            {/* Email Tab - Admin only. Moved here from Settings > Notifications. */}
+            {isAdmin && (
+              <TabsContent value="email" className="space-y-6">
+                <div className="flex justify-between items-center">
+                  <h2 className="text-xl font-semibold text-neutral-900 dark:text-white">Email Delivery</h2>
+                </div>
+                <div className="max-w-3xl">
+                  <EmailTester />
+                </div>
               </TabsContent>
             )}
 

@@ -277,7 +277,7 @@ export default function Analytics() {
                   {/* Top Event Types */}
                   <Card>
                     <CardHeader>
-                      <CardTitle className="text-lg">Top Event Types</CardTitle>
+                      <CardTitle className="text-lg">Top Booking Links</CardTitle>
                     </CardHeader>
                     <CardContent>
                       {analytics.topEventTypes.length === 0 ? (

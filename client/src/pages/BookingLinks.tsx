@@ -6,6 +6,9 @@ import { useToast } from '@/hooks/use-toast';
 import { apiRequest, queryClient } from '@/lib/queryClient';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { BookingLink, CalendarIntegration, insertBookingLinkSchema } from '@shared/schema';
+import { locationError } from '@shared/bookingLinkRules';
+import { matchesBookingLinkSearch } from '@/lib/bookingLinkSearch';
+import OnboardingChecklist from '@/components/onboarding/OnboardingChecklist';
 import { useUser } from '@/context/UserContext';
 import AppHeader from '@/components/layout/AppHeader';
 import Sidebar from '@/components/layout/Sidebar';
@@ -76,7 +79,8 @@ import {
   ShieldCheck,
   Users,
   Repeat,
-  Layers
+  Layers,
+  Search
 } from 'lucide-react';
 import {
   Tabs,
@@ -212,6 +216,11 @@ const createBookingLinkSchema = insertBookingLinkSchema
     teamId: z.number().nullable().optional(),
     teamMemberIds: z.array(z.number()).default([]),
     isTeamBooking: z.boolean().default(false),
+  })
+  // An in-person meeting has to say where. The API enforces the same rule.
+  .superRefine((values, ctx) => {
+    const message = locationError(values.meetingType, values.location);
+    if (message) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['location'], message });
   });
 
 type CreateBookingLinkFormValues = z.infer<typeof createBookingLinkSchema>;
@@ -365,12 +374,15 @@ export default function BookingLinks() {
   const [isCreateEventModalOpen, setIsCreateEventModalOpen] = useState(false);
   const [selectedLink, setSelectedLink] = useState<BookingLink | null>(null);
   const [meetingType, setMeetingType] = useState<string>('in-person');
+  const [searchQuery, setSearchQuery] = useState('');
   const { toast } = useToast();
 
   // Fetch booking links
   const { data: bookingLinks = [], isLoading } = useQuery<BookingLink[]>({
     queryKey: ['/api/booking'],
   });
+
+  const visibleLinks = bookingLinks.filter(link => matchesBookingLinkSearch(link, searchQuery));
 
   // Handle URL query parameters (?create=true or ?edit={id})
   useEffect(() => {
@@ -700,7 +712,7 @@ export default function BookingLinks() {
               <div>
                 <h1 className="text-xl md:text-2xl font-semibold text-neutral-900 dark:text-slate-100">Booking Links</h1>
                 <p className="text-sm text-neutral-500 dark:text-slate-400 mt-1">
-                  Create and manage booking links with detailed availability and scheduling rules.
+                  Create and manage booking links to let others schedule time with you.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -731,6 +743,19 @@ export default function BookingLinks() {
 
           <div className="flex-1 overflow-auto px-4 md:px-8 py-6 pb-20 md:pb-6">
             <div className="max-w-6xl">
+            {bookingLinks.length > 0 && (
+              <div className="relative w-full sm:w-72 mb-4">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-neutral-400" aria-hidden="true" />
+                <Input
+                  type="search"
+                  aria-label="Search booking links"
+                  placeholder="Search booking links..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="pl-9"
+                />
+              </div>
+            )}
             {isLoading ? (
               <div className="flex items-center justify-center h-64">
                 <p className="text-neutral-500 dark:text-slate-400">Loading booking links...</p>
@@ -747,9 +772,15 @@ export default function BookingLinks() {
                   <span>Create Booking Link</span>
                 </Button>
               </div>
+            ) : visibleLinks.length === 0 ? (
+              <div className="flex flex-col items-center justify-center h-64 text-center">
+                <Search className="h-12 w-12 text-neutral-400 dark:text-slate-500 mb-2" aria-hidden="true" />
+                <h2 className="text-lg font-medium text-neutral-600 dark:text-slate-300 mb-1">No booking links match "{searchQuery}"</h2>
+                <Button variant="outline" onClick={() => setSearchQuery('')}>Clear search</Button>
+              </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {bookingLinks.map((link) => (
+                {visibleLinks.map((link) => (
                   <Card key={link.id} className="overflow-hidden hover:shadow-md transition-shadow cursor-pointer" onClick={() => {
                             setSelectedLink(link);
                             setShowCreateModal(true);
@@ -955,8 +986,10 @@ export default function BookingLinks() {
 
       <MobileNavigation onCreateEventClick={handleCreateEvent} />
 
+      <OnboardingChecklist />
+
       <Dialog open={showCreateModal} onOpenChange={setShowCreateModal}>
-        <DialogContent className="w-[95vw] sm:max-w-[800px] max-h-[85vh] overflow-y-auto">
+        <DialogContent className="w-[95vw] sm:max-w-[800px] max-h-[85vh] overflow-y-auto grid-cols-[minmax(0,1fr)]" data-testid="booking-link-dialog">
           <DialogHeader>
             <DialogTitle>{selectedLink ? 'Edit Booking Link' : 'Create Booking Link'}</DialogTitle>
             <DialogDescription>
@@ -1104,10 +1137,11 @@ export default function BookingLinks() {
                     name="location"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel>Location</FormLabel>
+                        <FormLabel>Location <span className="text-red-500" aria-hidden="true">*</span></FormLabel>
                         <FormControl>
                           <Input
-                            placeholder="Add meeting location"
+                            placeholder="Where the meeting takes place"
+                            aria-required="true"
                             value={field.value || ''}
                             onChange={field.onChange}
                             onBlur={field.onBlur}

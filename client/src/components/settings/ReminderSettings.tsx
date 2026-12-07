@@ -1,8 +1,7 @@
-import { useUserSettings, useUpdateSettings, useReminderOptions, formatReminderTime } from '@/hooks/useReminders';
+import { useUserSettings, useUpdateSettings, useReminderOptions } from '@/hooks/useReminders';
+import { reminderStartPhrase } from '@/lib/reminderText';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Settings } from '@shared/schema';
 import { useState, useEffect } from 'react';
@@ -13,16 +12,12 @@ export default function ReminderSettings() {
   const { mutate: updateSettings, isPending } = useUpdateSettings();
   const reminderOptions = useReminderOptions();
   
-  const [emailNotifications, setEmailNotifications] = useState(true);
-  const [pushNotifications, setPushNotifications] = useState(true);
   const [defaultReminders, setDefaultReminders] = useState<number[]>([15]);
   const [isDirty, setIsDirty] = useState(false);
   
   // Initialize state from settings
   useEffect(() => {
     if (settings) {
-      setEmailNotifications(settings.emailNotifications ?? true);
-      setPushNotifications(settings.pushNotifications ?? true);
       setDefaultReminders(settings.defaultReminders as number[] || [15]);
       setIsDirty(false);
     }
@@ -30,8 +25,6 @@ export default function ReminderSettings() {
   
   const handleSave = () => {
     const updatedSettings: Partial<Settings> = {
-      emailNotifications,
-      pushNotifications,
       defaultReminders,
     };
     
@@ -45,16 +38,6 @@ export default function ReminderSettings() {
   const handleReminderChange = (value: string) => {
     const reminderTime = parseInt(value, 10);
     setDefaultReminders([reminderTime]);
-    setIsDirty(true);
-  };
-  
-  const toggleEmailNotifications = () => {
-    setEmailNotifications(!emailNotifications);
-    setIsDirty(true);
-  };
-  
-  const togglePushNotifications = () => {
-    setPushNotifications(!pushNotifications);
     setIsDirty(true);
   };
   
@@ -94,28 +77,10 @@ export default function ReminderSettings() {
             </Select>
           </div>
           
-          <div className="space-y-4 pt-4 border-t border-neutral-200">
-            <h3 className="text-sm font-medium">Notification Methods</h3>
-            <div className="space-y-2">
-              <div className="flex items-center space-x-2">
-                <Checkbox 
-                  id="emailNotifications" 
-                  checked={emailNotifications}
-                  onCheckedChange={toggleEmailNotifications}
-                />
-                <Label htmlFor="emailNotifications" className="cursor-pointer">Email notifications</Label>
-              </div>
-              <div className="flex items-center space-x-2">
-                <Checkbox 
-                  id="pushNotifications" 
-                  checked={pushNotifications}
-                  onCheckedChange={togglePushNotifications}
-                />
-                <Label htmlFor="pushNotifications" className="cursor-pointer">Push notifications</Label>
-              </div>
-            </div>
-          </div>
-          
+          <p className="text-sm text-neutral-500 pt-4 border-t border-neutral-200">
+            Whether reminders reach you by email or as push notifications is set on the Notifications tab.
+          </p>
+
           {isDirty && (
             <div className="pt-4 flex justify-end">
               <Button onClick={handleSave} disabled={isPending}>
@@ -139,7 +104,7 @@ export default function ReminderSettings() {
             <div className="border rounded bg-white p-3 text-sm">
               <p className="font-medium">Meeting Reminder: Team Standup</p>
               <p className="text-neutral-600 mt-1">
-                Your meeting "Team Standup" is scheduled to start in {formatReminderTime(defaultReminders[0] || 15).toLowerCase()}.
+                Your meeting "Team Standup" is scheduled to start {reminderStartPhrase(defaultReminders[0] ?? 15)}.
               </p>
               <p className="text-neutral-600 mt-2">
                 Time: 9:00 - 10:00 AM<br />
@@ -158,7 +123,7 @@ export default function ReminderSettings() {
               <div>
                 <p className="font-medium">Team Standup</p>
                 <p className="text-neutral-600">
-                  Starts in {formatReminderTime(defaultReminders[0] || 15).toLowerCase()}
+                  Starts {reminderStartPhrase(defaultReminders[0] ?? 15)}
                 </p>
               </div>
             </div>

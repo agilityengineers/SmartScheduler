@@ -158,7 +158,7 @@ export default function PublicTeamLanding({ teamSlug, orgSlug }: PublicTeamLandi
               <Calendar className="h-8 w-8 text-neutral-400 dark:text-slate-500" />
             </div>
             <h2 className="text-xl font-semibold text-neutral-900 dark:text-slate-100 mb-2">
-              No Available Event Types
+              No booking links available
             </h2>
             <p className="text-neutral-600 dark:text-slate-400">
               This team hasn't set up any booking links yet.

@@ -208,12 +208,12 @@ export function WebhookIntegrations() {
         <CardContent>
           <Alert className="mb-6">
             <Info className="h-4 w-4" />
-            <AlertTitle>How to Connect Brand Voice Interview</AlertTitle>
+            <AlertTitle>How to connect another app</AlertTitle>
             <AlertDescription className="mt-2">
               <div className="space-y-2 text-sm">
                 <p><strong>Step 1:</strong> Add an integration below. A secret will be generated that you can copy.</p>
-                <p><strong>Step 2:</strong> In Brand Voice Interview, paste the webhook URL and secret from here.</p>
-                <p><strong>Step 3:</strong> Brand Voice Interview will use the secret to sign webhook requests.</p>
+                <p><strong>Step 2:</strong> In the app you are connecting, paste the webhook URL and secret from here.</p>
+                <p><strong>Step 3:</strong> That app uses the secret to sign the webhook requests it sends.</p>
                 <p className="text-muted-foreground">Both systems must share the same secret for secure communication.</p>
               </div>
             </AlertDescription>
@@ -230,7 +230,7 @@ export function WebhookIntegrations() {
               </Button>
             </div>
             <p className="text-xs text-muted-foreground mt-2">
-              Copy this URL to Brand Voice Interview's webhook configuration.
+              Copy this URL into the other app's webhook configuration.
             </p>
           </div>
 
@@ -490,7 +490,7 @@ export function WebhookIntegrations() {
               {secretDialogTitle}
             </DialogTitle>
             <DialogDescription>
-              Copy this secret now and paste it into Brand Voice Interview's webhook configuration. 
+              Copy this secret now and paste it into the other app's webhook configuration. 
               This secret will not be shown again for security reasons.
             </DialogDescription>
           </DialogHeader>
@@ -523,7 +523,7 @@ export function WebhookIntegrations() {
             
             <div className="text-sm text-muted-foreground bg-muted p-3 rounded">
               <p className="font-medium mb-1">Next step:</p>
-              <p>Paste this secret into Brand Voice Interview's webhook settings to complete the connection.</p>
+              <p>Paste this secret into the other app's webhook settings to complete the connection.</p>
             </div>
           </div>
           
@@ -560,7 +560,7 @@ export function WebhookIntegrations() {
                 <CheckCircle2 className="h-4 w-4 text-green-600" />
                 <AlertTitle className="text-green-800 dark:text-green-200">SmartScheduler Ready</AlertTitle>
                 <AlertDescription className="text-green-700 dark:text-green-300">
-                  This integration is configured correctly. To complete the connection, ensure Brand Voice Interview has the same webhook secret configured.
+                  This integration is configured correctly. To complete the connection, make sure the other app has the same webhook secret configured.
                 </AlertDescription>
               </Alert>
             ) : (
