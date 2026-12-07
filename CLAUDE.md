@@ -27,7 +27,12 @@ npm run test:debug       # Debug mode
 npx playwright test -g "test name"  # Run specific test
 
 # Unit tests
+npm run test:server      # In-memory suites, no database needed
+DATABASE_URL=postgres://.../some_test_db npm run test:server:db   # Postgres-backed (database name must contain "test")
 tsx server/tests/<test-file>.ts
+
+# Browser checks for the Dec 2026 review fixes (needs `npm run dev` + demo accounts)
+npx playwright test e2e/review-fixes.spec.ts --project=chromium
 ```
 
 ## Architecture
@@ -98,6 +103,18 @@ tsx server/tests/<test-file>.ts
    - Support finds who holds a slug and releases it from **Admin → Booking Links** (`server/routes/adminBookingLinks.ts`, audit-logged), or against production with `tsx server/scripts/inspectBookingSlug.ts <slug>` and `tsx server/scripts/releaseBookingSlug.ts <slug> --owner <id|username|email> --confirm`.
    - Checks: `tsx server/tests/bookingSlugScopeTest.ts`.
 
+9. **Schema changes need no hand-written ALTER.** `server/schemaGuard.ts` runs on boot, compares the live database with `shared/schema.ts`, and applies anything purely additive (CREATE TABLE / ADD COLUMN). Anything else is drift, and in production drift stops the boot — that is deliberate, so a deploy ahead of its database fails at startup instead of serving 500s (`SCHEMA_DRIFT_ACTION=warn` downgrades it to a log line). It never drops, renames or retypes.
+
+10. **Busy time comes from `getBusyForUsers()`** in `server/utils/calendarBusyService.ts`, which reads connected Google calendars live for the window asked for and adds locally stored events. Availability and the final conflict check on booking both use it; do not go back to reading the local `events` mirror alone (that is how double-bookings happened when sync had silently stopped). Team links tally round-robin load from `storage.getBookingLinksByTeamId()`.
+
+11. **Dates on the Meetings calendar** go through `client/src/lib/calendarRange.ts` (calendar days in a named timezone, never the browser clock), and a user's timezone through `resolveUserTimeZone()` (Settings wins over the account row).
+
+12. **A failed request is not an empty result.** Pages decide what to show with `loadState()` (`client/src/lib/loadState.ts`) and render `<ErrorState>` with a retry on failure; empty states are for successful empty responses only. Server 500s return a generic message plus a request ID (`server/middleware/errorResponses.ts`) — never raw database text.
+
+13. **Organization-scoped admin routes** (domain controls, custom booking domains, data retention, SCIM config) get their organization from `organizationScopeFor(req)` in `server/utils/organizationScope.ts`: a company admin is held to their own organization; a platform admin names one with `?organizationId=`.
+
+14. **Booking-link rules shared by client and server** live in `shared/bookingLinkRules.ts` (an in-person link needs a location). "Booking Links" at `/booking` is the one screen and the one term; `/` redirects there when signed in.
+
 ## Environment Variables
 
 **Required:** `DATABASE_URL`, `SESSION_SECRET`
@@ -109,6 +126,8 @@ tsx server/tests/<test-file>.ts
 **Stripe:** `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`
 
 **Dev:** `USE_POSTGRES=true` to force PostgreSQL in development
+
+**Optional switches:** `SCHEMA_DRIFT_ACTION=warn` (boot despite schema drift), `AVAILABILITY_REQUIRE_CALENDAR=true` (offer no slots and refuse bookings when a connected calendar cannot be read, instead of falling back to stored events), `AUTO_LOGIN_MAX_DAYS` (maximum lifetime of an auto-login link, default 30), `KEEP_SEED_ACCOUNTS=true` (do not disable the example.com seed accounts on a production boot)
 
 ## Key Files
 
