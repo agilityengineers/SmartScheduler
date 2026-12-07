@@ -484,7 +484,7 @@ export default function AdminDashboard() {
       });
 
       // Redirect to login page
-      navigate('/login');
+      navigate('/sign-in');
       return;
     }
 
@@ -501,7 +501,7 @@ export default function AdminDashboard() {
             description: "Please log in to access the admin dashboard.",
             variant: "destructive"
           });
-          navigate('/login');
+          navigate('/sign-in');
         }
       }, 1500); // 1.5 second delay
 

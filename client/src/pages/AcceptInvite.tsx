@@ -176,7 +176,7 @@ export default function AcceptInvite() {
             </Alert>
           </CardContent>
           <CardFooter>
-            <Button onClick={() => navigate('/login')} className="w-full">
+            <Button onClick={() => navigate('/sign-in')} className="w-full">
               Go to Login
             </Button>
           </CardFooter>
@@ -205,7 +205,7 @@ export default function AcceptInvite() {
                   Your account has been created successfully. Welcome to SmartScheduler!
                 </AlertDescription>
               </Alert>
-              <Button onClick={() => navigate('/login')} className="w-full">
+              <Button onClick={() => navigate('/sign-in')} className="w-full">
                 Continue to Login
               </Button>
             </div>

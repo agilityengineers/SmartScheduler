@@ -206,3 +206,37 @@ declare global {
     }
   }
 }
+
+/**
+ * The Clerk Frontend API origin for a publishable key, e.g.
+ * https://above-llama-3267.clerk.accounts.dev (development) or
+ * https://clerk.smart-scheduler.ai (production). The key is
+ * `pk_{test|live}_` + base64("<host>$"). Used for the production CSP, so the
+ * policy follows the instance when the keys are swapped.
+ */
+export function clerkFrontendApiOrigin(publishableKey: string | undefined = process.env.CLERK_PUBLISHABLE_KEY): string | null {
+  const match = /^pk_(test|live)_(.+)$/.exec(publishableKey || '');
+  if (!match) return null;
+  try {
+    const host = Buffer.from(match[2], 'base64').toString('utf8').replace(/\$$/, '');
+    return /^[a-z0-9.-]+$/i.test(host) ? `https://${host}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * CSP sources Clerk's browser SDK needs, per Clerk's CSP guide: its script and
+ * API on the Frontend API host, Cloudflare Turnstile for bot protection, and
+ * blob: workers. Profile images come from img.clerk.com (covered by https:).
+ */
+export function clerkCspSources() {
+  const fapi = clerkFrontendApiOrigin();
+  const turnstile = 'https://challenges.cloudflare.com';
+  return {
+    scriptSrc: [fapi, turnstile].filter(Boolean) as string[],
+    connectSrc: [fapi, 'https://clerk-telemetry.com'].filter(Boolean) as string[],
+    frameSrc: [turnstile],
+    workerSrc: ["'self'", 'blob:'],
+  };
+}

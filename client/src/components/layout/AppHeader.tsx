@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu';
 import { useUser } from '@/context/UserContext';
+import { SignOutButton } from '@clerk/react';
 import { UserIcon, LogOut, Settings, Building, Users, Globe, ChevronDown, Menu } from 'lucide-react';
 import { getInitials } from '@/lib/utils';
 import NavigationDrawer from './NavigationDrawer';
@@ -24,7 +25,7 @@ interface AppHeaderProps {
 export default function AppHeader({ onCreateEvent }: AppHeaderProps) {
   const [location, setLocation] = useLocation();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const { user, organization, team, isAdmin, isCompanyAdmin, isTeamManager, logout, loading } = useUser();
+  const { user, organization, team, isAdmin, isCompanyAdmin, isTeamManager, loading } = useUser();
 
   const toggleDrawer = () => {
     setIsDrawerOpen(!isDrawerOpen);
@@ -158,10 +159,12 @@ export default function AppHeader({ onCreateEvent }: AppHeaderProps) {
                     <span>Settings</span>
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={logout} className="cursor-pointer">
-                    <LogOut className="mr-2 h-4 w-4" />
-                    <span>Logout</span>
-                  </DropdownMenuItem>
+                  <SignOutButton redirectUrl="/">
+                    <DropdownMenuItem className="cursor-pointer">
+                      <LogOut className="mr-2 h-4 w-4" />
+                      <span>Sign out</span>
+                    </DropdownMenuItem>
+                  </SignOutButton>
                 </DropdownMenuContent>
               </DropdownMenu>
             </>
@@ -169,13 +172,13 @@ export default function AppHeader({ onCreateEvent }: AppHeaderProps) {
             <div className="w-8 h-8" />
           ) : (
             <div className="flex space-x-3">
-              <Link href="/login">
+              <Link href="/sign-in">
                 <Button variant="outline" size="sm">
-                  Login
+                  Sign in
                 </Button>
               </Link>
-              <Link href="/register">
-                <Button size="sm">Register</Button>
+              <Link href="/sign-up">
+                <Button size="sm">Sign up</Button>
               </Link>
             </div>
           )}

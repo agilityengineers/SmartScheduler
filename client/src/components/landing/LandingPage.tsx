@@ -26,12 +26,12 @@ export default function LandingPage() {
                 SmartScheduler helps teams organize their time with powerful role-based permissions, organization management, and seamless calendar integrations.
               </p>
               <div className="flex flex-col sm:flex-row gap-4">
-                <Link href="/login">
+                <Link href="/sign-in">
                   <Button size="lg" className="w-full sm:w-auto">
-                    Login
+                    Sign in
                   </Button>
                 </Link>
-                <Link href="/register">
+                <Link href="/sign-up">
                   <Button size="lg" variant="outline" className="w-full sm:w-auto">
                     Create Account
                   </Button>
@@ -220,14 +220,14 @@ export default function LandingPage() {
             Create an account, connect your calendar, and share your first booking link in minutes.
           </p>
           <div className="flex flex-col sm:flex-row justify-center gap-4">
-            <Link href="/register">
+            <Link href="/sign-up">
               <Button size="lg" variant="secondary" className="w-full sm:w-auto">
                 Create Free Account
               </Button>
             </Link>
-            <Link href="/login">
+            <Link href="/sign-in">
               <Button size="lg" variant="outline" className="text-white border-white bg-transparent hover:bg-white/10 w-full sm:w-auto">
-                Login
+                Sign in
               </Button>
             </Link>
           </div>

@@ -33,7 +33,7 @@ export default function ApiDocumentation() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <Link href="/login">
+              <Link href="/sign-in">
                 <Button className="w-full">Log In</Button>
               </Link>
             </CardContent>

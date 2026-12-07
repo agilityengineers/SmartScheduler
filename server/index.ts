@@ -18,7 +18,7 @@ import { calendarSyncService } from "./utils/calendarSyncService";
 import { workflowExecutionService } from "./utils/workflowExecutionService";
 import { domainMiddleware } from "./middleware/domainMiddleware";
 import { getAllPlatformOrigins } from "./utils/domainConfig";
-import { createClerkMiddleware, apiAuthGuard, isClerkConfigured } from "./auth/clerkAuth";
+import { createClerkMiddleware, apiAuthGuard, isClerkConfigured, clerkCspSources } from "./auth/clerkAuth";
 
 // Suppress verbose console.log in production
 suppressVerboseLogging();
@@ -35,18 +35,21 @@ app.set('trust proxy', 1);
 
 // Security headers middleware
 const isDev = process.env.NODE_ENV !== 'production';
+const clerkCsp = clerkCspSources();
 app.use(helmet({
   contentSecurityPolicy: isDev ? false : {
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+      // Clerk sources come from the publishable key (dev or prod instance).
+      scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'", ...clerkCsp.scriptSrc],
       styleSrc: ["'self'", "'unsafe-inline'"],
       imgSrc: ["'self'", "data:", "https:"],
-      connectSrc: ["'self'"],
+      connectSrc: ["'self'", ...clerkCsp.connectSrc],
       fontSrc: ["'self'", "data:"],
       objectSrc: ["'none'"],
       mediaSrc: ["'self'"],
-      frameSrc: ["'self'"],
+      frameSrc: ["'self'", ...clerkCsp.frameSrc],
+      workerSrc: clerkCsp.workerSrc,
       frameAncestors: ["'self'", "chrome-extension:"],
     },
   },

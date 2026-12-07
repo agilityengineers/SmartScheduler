@@ -11,8 +11,8 @@
 import crypto from 'crypto';
 import { storage } from '../storage';
 import { UserRole } from '@shared/schema';
-import { linkOrProvisionUser, identityFromWebhookUser, deactivateDeletedClerkUser, syncProfileFromClerk, type ClerkIdentity } from '../auth/clerkUserSync';
-import { effectiveRole, isPublicApiPath } from '../auth/clerkAuth';
+import { linkOrProvisionUser, identityFromWebhookUser, identityFromSessionClaims, deactivateDeletedClerkUser, syncProfileFromClerk, type ClerkIdentity } from '../auth/clerkUserSync';
+import { effectiveRole, isPublicApiPath, clerkFrontendApiOrigin } from '../auth/clerkAuth';
 import { signOAuthState, verifyOAuthState, withSignedState } from '../auth/oauthState';
 import { handleClerkEvent, toWebRequest } from '../routes/clerkWebhook';
 import { verifyWebhook } from '@clerk/backend/webhooks';
@@ -163,6 +163,28 @@ async function main(): Promise<void> {
   check('old unsigned JSON state rejected', verifyOAuthState('{"name":"Work"}'), null);
   const wrapped = new URL(withSignedState('https://accounts.google.com/o/oauth2/auth?client_id=c&state=%7B%22name%22%3A%22Work%22%7D', 9));
   check('authorize URL keeps the provider state inside the envelope', verifyOAuthState(wrapped.searchParams.get('state'))?.innerState, '{"name":"Work"}');
+
+  console.log('\nSession-token claims (used when the Backend API is unreachable)');
+  {
+    const id = identityFromSessionClaims('user_claims', {
+      email: 'Mixed@Example.COM', username: 'pat_lee', first_name: 'Pat', last_name: '',
+      external_id: '42', metadata: { role: 'super_admin' },
+    });
+    check('email lowercased and treated as verified', [id.email, id.emailVerified], ['mixed@example.com', true]);
+    check('username, names and external_id read from claims', [id.username, id.firstName, id.lastName, id.externalId], ['pat_lee', 'Pat', null, '42']);
+    check('metadata passed through', id.publicMetadata, { role: 'super_admin' });
+    const bare = identityFromSessionClaims('user_bare', { email: '', username: null });
+    check('empty claims become nulls', [bare.email, bare.emailVerified, bare.username], [null, false, null]);
+  }
+
+  console.log('\nFrontend API origin for the production CSP');
+  check('dev key decodes to its instance host',
+    clerkFrontendApiOrigin('pk_test_' + Buffer.from('above-llama-3267.clerk.accounts.dev$').toString('base64')),
+    'https://above-llama-3267.clerk.accounts.dev');
+  check('live key decodes to the custom domain',
+    clerkFrontendApiOrigin('pk_live_' + Buffer.from('clerk.smart-scheduler.ai$').toString('base64')),
+    'https://clerk.smart-scheduler.ai');
+  check('garbage key gives no origin', clerkFrontendApiOrigin('not-a-key'), null);
 
   console.log(failures === 0 ? '\nAll Clerk checks passed.' : `\n${failures} check(s) FAILED.`);
   process.exitCode = failures === 0 ? 0 : 1;

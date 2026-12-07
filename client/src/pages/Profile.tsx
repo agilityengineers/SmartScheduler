@@ -15,21 +15,23 @@ import { apiRequest, queryClient } from '@/lib/queryClient';
 import { useMutation } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 import CreateEventModal from '@/components/calendar/CreateEventModal';
+import { UserProfile } from '@clerk/react';
 
 export default function Profile() {
   const { user, setUser } = useUser();
   const { toast } = useToast();
   const [bio, setBio] = useState(user?.bio || '');
   const [displayName, setDisplayName] = useState(user?.displayName || '');
-  const [email, setEmail] = useState(user?.email || '');
   const [isCreateEventModalOpen, setIsCreateEventModalOpen] = useState(false);
+  // Clerk's profile uses hash routes (#/security); land on its tab when linked there.
+  const [tab, setTab] = useState(() => (window.location.hash.startsWith('#/') ? 'account' : 'photo'));
   
   const handleCreateEvent = () => {
     setIsCreateEventModalOpen(true);
   };
 
   const updateProfileMutation = useMutation({
-    mutationFn: async (data: { displayName?: string; email?: string; bio?: string }) => {
+    mutationFn: async (data: { displayName?: string; bio?: string }) => {
       const response = await apiRequest('PATCH', `/api/users/${user?.id}`, data);
       return response.json();
     },
@@ -39,7 +41,6 @@ export default function Profile() {
         setUser({
           ...user,
           displayName: data.displayName || user.displayName,
-          email: data.email || user.email,
           bio: data.bio || user.bio
         });
       }
@@ -61,7 +62,6 @@ export default function Profile() {
     e.preventDefault();
     updateProfileMutation.mutate({
       displayName,
-      email,
       bio
     });
   };
@@ -82,10 +82,11 @@ export default function Profile() {
           </div>
           
           <div className="flex-1 overflow-auto p-6">
-            <Tabs defaultValue="photo" className="w-full">
-              <TabsList className="grid w-full grid-cols-2 mb-6">
+            <Tabs value={tab} onValueChange={setTab} className="w-full">
+              <TabsList className="grid w-full grid-cols-3 mb-6">
                 <TabsTrigger value="photo">Profile Photo</TabsTrigger>
                 <TabsTrigger value="info">Personal Info</TabsTrigger>
+                <TabsTrigger value="account">Account &amp; Security</TabsTrigger>
               </TabsList>
               
               <TabsContent value="photo" className="space-y-4">
@@ -125,13 +126,19 @@ export default function Profile() {
                         
                         <div className="space-y-2">
                           <Label htmlFor="email">Email Address</Label>
-                          <Input 
-                            id="email" 
-                            type="email" 
-                            value={email} 
-                            onChange={(e) => setEmail(e.target.value)}
-                            placeholder="you@example.com"
+                          <Input
+                            id="email"
+                            type="email"
+                            value={user?.email || ''}
+                            readOnly
+                            disabled
                           />
+                          <p className="text-sm text-muted-foreground">
+                            Your email is also how you sign in, so it's changed (and verified) under{' '}
+                            <button type="button" className="underline" onClick={() => setTab('account')}>
+                              Account &amp; Security
+                            </button>.
+                          </p>
                         </div>
                         
                         <div className="space-y-2">
@@ -159,6 +166,12 @@ export default function Profile() {
                     </form>
                   </CardContent>
                 </Card>
+              </TabsContent>
+
+              <TabsContent value="account" className="space-y-4">
+                {/* Clerk's prebuilt profile: email addresses, password, two-factor,
+                    passkeys, connected sign-in accounts, active devices. */}
+                <UserProfile routing="hash" />
               </TabsContent>
             </Tabs>
           </div>

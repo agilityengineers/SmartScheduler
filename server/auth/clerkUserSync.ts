@@ -80,16 +80,20 @@ export function identityFromBackendUser(u: any): ClerkIdentity {
  * treated as verified.
  */
 export function identityFromSessionClaims(clerkUserId: string, claims: Record<string, any> | null | undefined): ClerkIdentity {
-  const email = typeof claims?.email === 'string' && claims.email ? claims.email.toLowerCase() : null;
+  // Session-token claims configured in the Clerk dashboard (Sessions →
+  // Customize session token): email, metadata, username, first_name,
+  // last_name, external_id. Clerk renders a missing value as "" or null.
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  const email = text(claims?.email)?.toLowerCase() ?? null;
   return {
     clerkUserId,
     email,
     emailVerified: !!email,
-    firstName: null,
-    lastName: null,
-    username: null,
+    firstName: text(claims?.first_name),
+    lastName: text(claims?.last_name),
+    username: text(claims?.username),
     imageUrl: null,
-    externalId: null,
+    externalId: text(claims?.external_id),
     publicMetadata: (claims?.metadata && typeof claims.metadata === 'object') ? claims.metadata : {},
   };
 }

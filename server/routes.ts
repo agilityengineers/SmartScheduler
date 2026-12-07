@@ -56,6 +56,7 @@ import bookingPathsRoutes from './routes/bookingPaths';
 import adminBookingLinksRoutes from './routes/adminBookingLinks';
 import smartSchedulerWebhookRoutes from './routes/smartSchedulerWebhook';
 import clerkWebhookRoutes from './routes/clerkWebhook';
+import authConfigRoutes from './routes/authConfig';
 import zoomWebhookRoutes from './routes/zoomWebhook';
 import unsubscribeRoutes from './routes/unsubscribe';
 import analyticsRoutes from './routes/analytics';
@@ -178,6 +179,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // This is done outside the function to avoid syntax errors
 
   // Register route modules
+  app.use('/api/public/auth-config', authConfigRoutes);
   app.use('/api/public', bookingPathsRoutes);
 
   // Email unsubscribe (no authentication - uses a signed one-click token)

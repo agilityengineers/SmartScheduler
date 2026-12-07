@@ -1,5 +1,20 @@
 import { useState } from 'react';
-import axios from 'axios';
+// fetch (not axios) so requests carry the Clerk session token; see lib/auth.tsx.
+async function request(method: 'GET' | 'POST', url: string, body?: unknown): Promise<{ data: any }> {
+  const res = await fetch(url, {
+    method,
+    credentials: 'include',
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const error: any = new Error(data?.message || res.statusText);
+    error.response = { data };
+    throw error;
+  }
+  return { data };
+}
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -79,7 +94,7 @@ export default function EmailTester() {
       setIsLoading(true);
       setLastResult(null);
       
-      const response = await axios.post('/api/email/test', { email });
+      const response = await request('POST', '/api/email/test', { email });
       
       // Store the response
       setLastResult({
@@ -118,7 +133,7 @@ export default function EmailTester() {
       setIsDiagnosticLoading(true);
       setDiagnosticResult(null);
       
-      const response = await axios.get('/api/email/diagnostics');
+      const response = await request('GET', '/api/email/diagnostics');
       setDiagnosticResult(response.data);
       
       toast({

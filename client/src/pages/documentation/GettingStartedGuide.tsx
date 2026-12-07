@@ -31,7 +31,7 @@ export default function GettingStartedGuide() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <Link href="/login">
+              <Link href="/sign-in">
                 <Button className="w-full">Log In</Button>
               </Link>
             </CardContent>
