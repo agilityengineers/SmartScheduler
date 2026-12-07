@@ -86,3 +86,5 @@ vite.config.ts.*
 config/secrets.json
 secrets/
 private/
+# Clerk migration reports (contain users' emails)
+clerk-migration-*.csv

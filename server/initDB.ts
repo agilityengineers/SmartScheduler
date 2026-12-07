@@ -198,7 +198,7 @@ async function scopeBookingLinkSlugToOwner(): Promise<void> {
  *
  * Mirrors migrations/0009_link_users_to_clerk.sql.
  */
-async function linkUsersToClerk(): Promise<void> {
+export async function linkUsersToClerk(): Promise<void> {
   try {
     await db.execute(sql`
       ALTER TABLE users ADD COLUMN IF NOT EXISTS clerk_user_id TEXT;
