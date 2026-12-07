@@ -28,14 +28,6 @@ export function App() {
     checkAuth();
   }, [checkAuth]);
 
-  const handleLoginSuccess = (user: User) => {
-    setAuthState((prev) => ({
-      ...prev!,
-      isAuthenticated: true,
-      user,
-    }));
-  };
-
   const handleLogout = async () => {
     await chrome.runtime.sendMessage({ type: 'LOGOUT' });
     const baseUrl = await resolveBaseUrl();
@@ -51,7 +43,7 @@ export function App() {
   }
 
   if (!authState?.isAuthenticated) {
-    return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
+    return <LoginScreen onCheckAgain={checkAuth} />;
   }
 
   return (

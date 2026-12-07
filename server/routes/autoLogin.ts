@@ -3,6 +3,7 @@ import { storage } from '../storage';
 import { autoLoginService, ExpirationOption } from '../utils/autoLoginService';
 import { logAuditEvent } from './auditLog';
 import { getBaseUrlForDomain } from '../utils/domainConfig';
+import { createSignInTicket } from '../auth/clerkAdmin';
 
 /**
  * Rate limiter for the public auto-login endpoint.
@@ -225,17 +226,25 @@ adminRouter.delete('/:id', async (req: Request, res: Response) => {
 const publicRouter = Router();
 
 /**
- * GET /:token - Consume auto-login token and establish session
+ * GET /:token - Consume an auto-login link.
  *
- * IMPORTANT: This endpoint MUST NOT be cached by browsers.
- * Each visit must hit the server to establish a fresh session.
- * Without proper cache-control headers, browsers may cache the 302 redirect
- * and skip the server entirely on subsequent visits, causing login failures.
+ * Sign-in belongs to Clerk now, so instead of writing a session ourselves we
+ * mint a single-use Clerk sign-in ticket (valid 5 minutes) for the linked
+ * Clerk user and send the browser to Clerk's sign-in screen, which completes
+ * it. The auto-login link itself keeps its old rules (expiry, revocation,
+ * use count, audit log).
+ *
+ * Note: like the old links, this skips the password, and Clerk sign-in
+ * tickets also skip two-factor. Treat these links as credentials.
+ *
+ * IMPORTANT: This endpoint MUST NOT be cached by browsers, or a cached 302
+ * would skip the server (and the ticket would be stale).
  */
+function signInError(code: string): string {
+  return `/sign-in?link_error=${encodeURIComponent(code)}`;
+}
+
 publicRouter.get('/:token', async (req: Request, res: Response) => {
-  // Prevent browser caching of this redirect - CRITICAL for auto-login to work multiple times
-  // Without these headers, browsers may cache the 302 redirect and skip the server,
-  // causing subsequent auto-login attempts to fail (user goes to / without a session)
   res.set({
     'Cache-Control': 'no-store, no-cache, must-revalidate, private, max-age=0',
     'Pragma': 'no-cache',
@@ -245,64 +254,49 @@ publicRouter.get('/:token', async (req: Request, res: Response) => {
   try {
     const clientIp = req.ip || req.headers['x-forwarded-for']?.toString() || 'unknown';
 
-    // Rate limiting
     if (!checkRateLimit(clientIp)) {
       console.log(`[AUTO-LOGIN] Rate limit exceeded for IP: ${clientIp}`);
-      return res.redirect('/login?error=rate_limited');
+      return res.redirect(signInError('rate_limited'));
     }
 
     const { token } = req.params;
     if (!token || token.length < 10) {
-      return res.redirect('/login?error=invalid_link');
+      return res.redirect(signInError('invalid_link'));
     }
 
-    // Validate the token
     const validation = await autoLoginService.validateToken(token);
-
     if (!validation.valid || !validation.userId) {
       console.log(`[AUTO-LOGIN] Invalid token attempt from IP: ${clientIp}, reason: ${validation.reason}`);
-      return res.redirect(`/login?error=${validation.reason || 'invalid_link'}`);
+      return res.redirect(signInError(validation.reason || 'invalid_link'));
     }
 
-    // Load the target user
     const user = await storage.getUser(validation.userId);
-    if (!user) {
-      console.log(`[AUTO-LOGIN] Target user not found: ${validation.userId}`);
-      return res.redirect('/login?error=invalid_link');
+    if (!user || user.deactivatedAt) {
+      console.log(`[AUTO-LOGIN] Target user missing or deactivated: ${validation.userId}`);
+      return res.redirect(signInError('invalid_link'));
+    }
+    if (!user.clerkUserId) {
+      // Not migrated to Clerk yet (see server/scripts/migrateUsersToClerk.ts).
+      console.log(`[AUTO-LOGIN] users.id ${user.id} has no Clerk account yet`);
+      return res.redirect(signInError('account_not_migrated'));
     }
 
-    // Establish session (matching the standard login pattern)
-    (req.session as any).userId = user.id;
-    (req.session as any).username = user.username;
-    (req.session as any).userRole = user.role;
+    const ticket = await createSignInTicket(user.clerkUserId, 5 * 60);
 
-    // Save the session
-    req.session.save(async (err) => {
-      if (err) {
-        console.error('[AUTO-LOGIN] Error saving session:', err);
-        return res.redirect('/login?error=session_error');
-      }
-
-      // Record token usage
-      if (validation.tokenId) {
-        await autoLoginService.recordUsage(validation.tokenId);
-      }
-
-      // Log audit event
-      await logAuditEvent(req, 'auto_login_used', 'auto_login_token', validation.tokenId || undefined, {
-        targetUserId: user.id,
-        targetUsername: user.username,
-        ipAddress: clientIp,
-      });
-
-      console.log(`[AUTO-LOGIN] User ${user.username} (ID: ${user.id}) logged in via auto-login token from IP: ${clientIp}`);
-
-      // Redirect to home page
-      res.redirect('/');
+    if (validation.tokenId) {
+      await autoLoginService.recordUsage(validation.tokenId);
+    }
+    await logAuditEvent(req, 'auto_login_used', 'auto_login_token', validation.tokenId || undefined, {
+      targetUserId: user.id,
+      targetUsername: user.username,
+      ipAddress: clientIp,
     });
+    console.log(`[AUTO-LOGIN] users.id ${user.id} sent to Clerk with a sign-in ticket (IP ${clientIp})`);
+
+    res.redirect(`/sign-in?__clerk_ticket=${encodeURIComponent(ticket)}&redirect_url=${encodeURIComponent('/')}`);
   } catch (error) {
     console.error('[AUTO-LOGIN] Error processing auto-login:', error);
-    res.redirect('/login?error=server_error');
+    res.redirect(signInError('server_error'));
   }
 });
 

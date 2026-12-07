@@ -1,273 +1,153 @@
-import { useState, useEffect } from 'react';
-import { useForm } from 'react-hook-form';
-import { useLocation } from 'wouter';
-import { zodResolver } from '@hookform/resolvers/zod';
-import { z } from 'zod';
-import { apiRequest } from '@/lib/queryClient';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
+/**
+ * /accept-invite?token=… : join SmartScheduler from an admin's invitation.
+ *
+ * Sign-up and sign-in are Clerk's. This page shows who the invitation is
+ * for, sends the person to Clerk (and back here afterwards), then accepts the
+ * invitation into the signed-in account, which picks up the invited company,
+ * team, role and any free access.
+ */
+import { useEffect, useState } from 'react';
+import { useLocation, useSearch } from 'wouter';
+import { SignOutButton } from '@clerk/react';
 import { AlertCircle, CheckCircle2, Gift } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { AuthLoading, useAppAuth } from '@/lib/auth';
+import { useUser } from '@/context/UserContext';
 
-// Form schema for accepting an invitation and setting a password
-const acceptInviteSchema = z.object({
-  firstName: z.string().optional(),
-  lastName: z.string().optional(),
-  username: z.string()
-    .regex(/^[a-zA-Z0-9._-]*$/, 'Username may only contain letters, numbers, and . _ -')
-    .refine(v => v === '' || v.length >= 3, 'Username must be at least 3 characters')
-    .optional(),
-  password: z.string()
-    .min(8, 'Password must be at least 8 characters long')
-    .regex(/[a-z]/, 'Password must contain at least one lowercase letter')
-    .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
-    .regex(/[0-9]/, 'Password must contain at least one number'),
-  confirmPassword: z.string(),
-}).refine(data => data.password === data.confirmPassword, {
-  message: "Passwords don't match",
-  path: ["confirmPassword"],
-});
-
-type AcceptInviteFormValues = z.infer<typeof acceptInviteSchema>;
+interface InviteInfo {
+  valid: boolean;
+  status: string;
+  message?: string;
+  email?: string;
+  role?: string;
+  isComped?: boolean;
+}
 
 export default function AcceptInvite() {
   const [, navigate] = useLocation();
-  const [location] = useLocation();
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const token = (new URLSearchParams(useSearch()).get('token') || '').trim();
+  const auth = useAppAuth();
+  const { user, refreshUser } = useUser();
+  const [invite, setInvite] = useState<InviteInfo | null>(null);
+  const [accepting, setAccepting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState(false);
-  const [tokenValid, setTokenValid] = useState<boolean | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [token, setToken] = useState<string>('');
-  const [inviteEmail, setInviteEmail] = useState<string>('');
-  const [isComped, setIsComped] = useState<boolean>(false);
+  const [mismatch, setMismatch] = useState(false);
+  const [accepted, setAccepted] = useState(false);
 
-  // Extract token from URL query string
   useEffect(() => {
-    try {
-      const search = location.includes('?') ? location.split('?')[1] : window.location.search;
-      const params = new URLSearchParams(search);
-      const urlToken = (params.get('token') || '').trim();
-
-      if (urlToken) {
-        setToken(urlToken);
-      } else {
-        setToken('');
-        setTokenValid(false);
-        setLoading(false);
-        setError('No invitation token found in the link. Please contact your administrator for a new invitation.');
-      }
-    } catch (err) {
-      console.error('Error parsing invitation token from URL:', err);
-      setToken('');
-      setTokenValid(false);
-      setLoading(false);
-      setError('Error processing the invitation link. Please contact your administrator.');
-    }
-  }, [location]);
-
-  // Validate the token with the server
-  useEffect(() => {
-    const validateToken = async () => {
-      if (!token) return;
-
-      try {
-        const response = await apiRequest('GET', `/api/invitations/${encodeURIComponent(token)}`);
-        const data = await response.json();
-
-        if (data.valid === true) {
-          setTokenValid(true);
-          setInviteEmail(data.email || '');
-          setIsComped(data.isComped === true);
-        } else {
-          setTokenValid(false);
-          setError(data.message || 'This invitation link is invalid or has expired.');
-        }
-      } catch (err) {
-        console.error('Invitation validation error:', err);
-        setTokenValid(false);
-        setError(err instanceof Error ? err.message : 'Invalid or expired invitation');
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    validateToken();
-  }, [token]);
-
-  const { register, handleSubmit, formState: { errors } } = useForm<AcceptInviteFormValues>({
-    resolver: zodResolver(acceptInviteSchema),
-    defaultValues: {
-      firstName: '',
-      lastName: '',
-      username: '',
-      password: '',
-      confirmPassword: '',
-    }
-  });
-
-  const onSubmit = async (data: AcceptInviteFormValues) => {
     if (!token) {
-      setError('No invitation token provided.');
+      setInvite({ valid: false, status: 'missing', message: 'No invitation token found in the link. Please ask your administrator for a new invitation.' });
       return;
     }
+    fetch(`/api/invitations/${encodeURIComponent(token)}`)
+      .then((r) => r.json())
+      .then(setInvite)
+      .catch(() => setInvite({ valid: false, status: 'error', message: 'Could not check this invitation. Please try again.' }));
+  }, [token]);
 
-    setIsSubmitting(true);
+  const accept = async () => {
+    setAccepting(true);
     setError(null);
-
     try {
-      const response = await apiRequest('POST', `/api/invitations/${encodeURIComponent(token)}/accept`, {
-        password: data.password,
-        username: data.username ? data.username.trim() : undefined,
-        firstName: data.firstName || undefined,
-        lastName: data.lastName || undefined,
-      });
-
-      const result = await response.json();
-
-      if (result.success) {
-        setSuccess(true);
-        // If a session was established, send the user into the app shortly.
-        if (result.sessionEstablished) {
-          setTimeout(() => {
-            window.location.href = '/';
-          }, 1500);
-        }
-      } else {
-        setError(result.message || 'Failed to accept invitation. Please try again.');
+      const res = await fetch(`/api/invitations/${encodeURIComponent(token)}/accept`, { method: 'POST', credentials: 'include' });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMismatch(body?.status === 'email_mismatch');
+        setError(body?.message || 'Could not accept the invitation.');
+        return;
       }
-    } catch (err) {
-      console.error('Accept invitation error:', err);
-      setError(err instanceof Error ? err.message : 'An unexpected error occurred. Please try again later.');
+      setAccepted(true);
+      await refreshUser();
+      setTimeout(() => navigate('/'), 1200);
     } finally {
-      setIsSubmitting(false);
+      setAccepting(false);
     }
   };
 
-  if (loading) {
-    return (
-      <div className="container mx-auto flex items-center justify-center min-h-[calc(100vh-3.5rem)] py-8">
-        <Card className="w-full max-w-md">
-          <CardContent className="py-8">
-            <div className="text-center">
-              <p>Validating your invitation...</p>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    );
-  }
+  // Back from Clerk already signed in: accept straight away.
+  const signedInEmail = user?.email?.toLowerCase();
+  const matches = !!invite?.email && signedInEmail === invite.email.toLowerCase();
+  useEffect(() => {
+    if (invite?.valid && auth.isSignedIn && user && matches && !accepted && !accepting && !error) accept();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invite?.valid, auth.isSignedIn, user?.id, matches]);
 
-  if (tokenValid === false) {
-    return (
-      <div className="container mx-auto flex items-center justify-center min-h-[calc(100vh-3.5rem)] py-8">
-        <Card className="w-full max-w-md">
-          <CardHeader>
-            <CardTitle className="text-2xl text-center">Invalid Invitation</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <Alert variant="destructive">
-              <AlertCircle className="h-4 w-4" />
-              <AlertDescription>
-                {error || 'This invitation link is invalid or has expired. Please contact your administrator.'}
-              </AlertDescription>
-            </Alert>
-          </CardContent>
-          <CardFooter>
-            <Button onClick={() => navigate('/sign-in')} className="w-full">
-              Go to Login
-            </Button>
-          </CardFooter>
-        </Card>
-      </div>
-    );
-  }
+  if (!invite || !auth.isLoaded || (auth.isSignedIn && !user)) return <AuthLoading />;
+
+  const here = `/accept-invite?token=${encodeURIComponent(token)}`;
+  const withReturn = (path: string) => `${path}?redirect_url=${encodeURIComponent(here)}`;
 
   return (
-    <div className="container mx-auto flex items-center justify-center min-h-[calc(100vh-3.5rem)] py-8">
+    <div className="min-h-screen flex items-center justify-center bg-muted/30 p-6">
       <Card className="w-full max-w-md">
         <CardHeader>
-          <CardTitle className="text-2xl text-center">Accept Your Invitation</CardTitle>
-          <CardDescription className="text-center">
-            {inviteEmail
-              ? <>Create your account for <strong>{inviteEmail}</strong></>
-              : 'Create your account'}
-          </CardDescription>
+          <CardTitle>{accepted ? 'Welcome aboard' : "You're invited to SmartScheduler"}</CardTitle>
+          {invite.valid && invite.email && !accepted && (
+            <CardDescription>This invitation is for <strong>{invite.email}</strong>.</CardDescription>
+          )}
         </CardHeader>
-        <CardContent>
-          {success ? (
-            <div className="space-y-4">
-              <Alert className="bg-green-50 border-green-200">
-                <CheckCircle2 className="h-4 w-4 text-green-600" />
-                <AlertDescription className="text-green-600">
-                  Your account has been created successfully. Welcome to SmartScheduler!
-                </AlertDescription>
-              </Alert>
-              <Button onClick={() => navigate('/sign-in')} className="w-full">
-                Continue to Login
-              </Button>
-            </div>
-          ) : (
-            <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-              {error && (
-                <Alert variant="destructive">
-                  <AlertCircle className="h-4 w-4" />
-                  <AlertDescription>{error}</AlertDescription>
-                </Alert>
-              )}
+        <CardContent className="space-y-4">
+          {!invite.valid && (
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>{invite.message || 'This invitation is no longer valid.'}</AlertDescription>
+            </Alert>
+          )}
 
-              {isComped && (
-                <Alert className="bg-green-50 border-green-200">
-                  <Gift className="h-4 w-4 text-green-600" />
-                  <AlertDescription className="text-green-700">
-                    Your account includes complimentary free access.
-                  </AlertDescription>
-                </Alert>
-              )}
+          {invite.valid && invite.isComped && !accepted && (
+            <Alert>
+              <Gift className="h-4 w-4" />
+              <AlertDescription>Your account includes complimentary access.</AlertDescription>
+            </Alert>
+          )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-2">
-                  <Label htmlFor="firstName">First Name</Label>
-                  <Input id="firstName" placeholder="First name" {...register('firstName')} />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="lastName">Last Name</Label>
-                  <Input id="lastName" placeholder="Last name" {...register('lastName')} />
-                </div>
-              </div>
+          {accepted && (
+            <Alert>
+              <CheckCircle2 className="h-4 w-4" />
+              <AlertDescription>Invitation accepted. Taking you to your dashboard…</AlertDescription>
+            </Alert>
+          )}
 
-              <div className="space-y-2">
-                <Label htmlFor="username">Username <span className="text-muted-foreground text-xs">(optional)</span></Label>
-                <Input id="username" placeholder="Leave blank to auto-generate" {...register('username')} />
-                {errors.username && (
-                  <p className="text-sm text-red-500">{errors.username.message}</p>
-                )}
-              </div>
+          {error && (
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
 
-              <div className="space-y-2">
-                <Label htmlFor="password">Password</Label>
-                <Input id="password" type="password" placeholder="Choose a password" {...register('password')} />
-                {errors.password && (
-                  <p className="text-sm text-red-500">{errors.password.message}</p>
-                )}
-              </div>
+          {invite.valid && !auth.isSignedIn && (
+            <p className="text-sm text-muted-foreground">
+              Create your account with <strong>{invite.email}</strong> (or sign in if you already have one). You'll come back here to finish.
+            </p>
+          )}
 
-              <div className="space-y-2">
-                <Label htmlFor="confirmPassword">Confirm Password</Label>
-                <Input id="confirmPassword" type="password" placeholder="Confirm your password" {...register('confirmPassword')} />
-                {errors.confirmPassword && (
-                  <p className="text-sm text-red-500">{errors.confirmPassword.message}</p>
-                )}
-              </div>
-
-              <Button type="submit" className="w-full" disabled={isSubmitting}>
-                {isSubmitting ? 'Creating account...' : 'Create Account'}
-              </Button>
-            </form>
+          {invite.valid && auth.isSignedIn && user && !accepted && (
+            <p className="text-sm text-muted-foreground">Signed in as <strong>{user.email}</strong>.</p>
           )}
         </CardContent>
+        <CardFooter className="flex flex-col gap-2">
+          {!invite.valid && (
+            <Button className="w-full" onClick={() => navigate('/sign-in')}>Go to sign in</Button>
+          )}
+          {invite.valid && !auth.isSignedIn && (
+            <>
+              <Button className="w-full" onClick={() => navigate(withReturn('/sign-up'))}>Create account</Button>
+              <Button className="w-full" variant="outline" onClick={() => navigate(withReturn('/sign-in'))}>I already have an account</Button>
+            </>
+          )}
+          {invite.valid && auth.isSignedIn && user && !accepted && !mismatch && (
+            <Button className="w-full" disabled={accepting} onClick={accept}>
+              {accepting ? 'Accepting…' : 'Accept invitation'}
+            </Button>
+          )}
+          {mismatch && (
+            <SignOutButton redirectUrl={withReturn('/sign-in')}>
+              <Button className="w-full" variant="outline">Sign in with {invite.email}</Button>
+            </SignOutButton>
+          )}
+        </CardFooter>
       </Card>
     </div>
   );

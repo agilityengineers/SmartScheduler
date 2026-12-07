@@ -2,7 +2,28 @@
 // Handles auth state management and acts as API proxy for content scripts
 
 import type { ExtensionMessage, AuthState, User } from '../shared/types';
-import { getCurrentUser, login, logout, getBookingLinks, resolveBaseUrl } from '../shared/api-client';
+import { createClerkClient } from '@clerk/chrome-extension/client';
+import type { Clerk } from '@clerk/clerk-js/no-rhc';
+import { getCurrentUser, getBookingLinks, resolveBaseUrl, setTokenProvider } from '../shared/api-client';
+
+// Clerk, sharing the web app's session (sync host). Both values are set at
+// build time; see browser-extension/.env.example.
+const CLERK_PUBLISHABLE_KEY = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
+const CLERK_SYNC_HOST = import.meta.env.VITE_CLERK_SYNC_HOST as string | undefined;
+
+let clerkPromise: Promise<Clerk> | null = null;
+function getClerk() {
+  if (!CLERK_PUBLISHABLE_KEY) throw new Error('VITE_CLERK_PUBLISHABLE_KEY was not set when the extension was built');
+  if (!clerkPromise) {
+    clerkPromise = createClerkClient({ publishableKey: CLERK_PUBLISHABLE_KEY, syncHost: CLERK_SYNC_HOST, background: true });
+  }
+  return clerkPromise;
+}
+
+setTokenProvider(async () => {
+  const clerk = await getClerk();
+  return clerk.session ? await clerk.session.getToken() : null;
+});
 
 let cachedAuthState: AuthState = {
   isAuthenticated: false,
@@ -50,40 +71,26 @@ async function handleMessage(message: ExtensionMessage): Promise<unknown> {
     case 'GET_AUTH_STATE':
       return await refreshAuthState();
 
-    case 'LOGIN': {
-      try {
-        const user = await login(message.payload.username, message.payload.password);
-        const baseUrl = await resolveBaseUrl();
-        cachedAuthState = {
-          isAuthenticated: true,
-          user: user as User,
-          baseUrl,
-        };
-        chrome.action.setBadgeText({ text: '' });
-        return { success: true, user };
-      } catch (err) {
-        return {
-          success: false,
-          error: err instanceof Error ? err.message : 'Login failed',
-        };
-      }
+    case 'OPEN_SIGN_IN': {
+      // Sign-in happens on the website (Clerk's own screens, with two-factor
+      // and passkeys); the extension picks the session up via sync host.
+      const baseUrl = await resolveBaseUrl();
+      await chrome.tabs.create({ url: `${baseUrl}/sign-in` });
+      return { success: true };
     }
 
     case 'LOGOUT': {
       try {
-        await logout();
-        const baseUrl = await resolveBaseUrl();
-        cachedAuthState = {
-          isAuthenticated: false,
-          user: null,
-          baseUrl,
-        };
-        chrome.action.setBadgeText({ text: '!' });
-        chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
-        return { success: true };
+        const clerk = await getClerk();
+        await clerk.signOut();
       } catch {
-        return { success: false };
+        // Already signed out, or Clerk unreachable: show signed-out either way.
       }
+      const baseUrl = await resolveBaseUrl();
+      cachedAuthState = { isAuthenticated: false, user: null, baseUrl };
+      chrome.action.setBadgeText({ text: '!' });
+      chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
+      return { success: true };
     }
 
     case 'GET_BOOKING_LINKS': {

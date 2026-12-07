@@ -1,5 +1,4 @@
 import { Router, Request, Response } from 'express';
-import bcrypt from 'bcrypt';
 import { z } from 'zod';
 import { storage } from '../storage';
 import { invitationService } from '../utils/invitationService';
@@ -7,8 +6,8 @@ import { emailService } from '../utils/emailService';
 import { UserRole, InvitationStatus } from '../../shared/schema';
 import { logAuditEvent } from './auditLog';
 import { getBaseUrlForDomain } from '../utils/domainConfig';
-
-const BCRYPT_SALT_ROUNDS = 12;
+import { resolveRequestUser } from '../auth/clerkAuth';
+import { ClerkAdminError, setSuperAdmin } from '../auth/clerkAdmin';
 
 // Roles an admin is allowed to assign through an invitation.
 const ASSIGNABLE_ROLES = [
@@ -48,30 +47,6 @@ setInterval(() => {
     }
   });
 }, 10 * 60 * 1000);
-
-/**
- * Derives a unique username from an email address, appending a numeric
- * suffix if needed to avoid collisions.
- */
-async function generateUniqueUsername(email: string): Promise<string> {
-  const base = (email.split('@')[0] || 'user')
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]/g, '')
-    .slice(0, 24) || 'user';
-
-  let candidate = base;
-  let suffix = 0;
-  // Cap attempts to avoid an unbounded loop.
-  while (await storage.getUserByUsername(candidate)) {
-    suffix++;
-    candidate = `${base}${suffix}`;
-    if (suffix > 9999) {
-      candidate = `${base}${Date.now()}`;
-      break;
-    }
-  }
-  return candidate;
-}
 
 function buildInviteUrl(req: Request, token: string): string {
   const entryDomain = (req.session as any)?.entryDomain;
@@ -264,16 +239,17 @@ publicRouter.get('/:token', async (req: Request, res: Response) => {
   });
 });
 
-const acceptInviteSchema = z.object({
-  password: z.string().min(8),
-  username: z.string().min(3).max(30).regex(/^[a-zA-Z0-9._-]+$/).optional(),
-  firstName: z.string().max(100).optional(),
-  lastName: z.string().max(100).optional(),
-});
-
 /**
- * POST /:token/accept - Accept an invitation: create the account, apply
- * comped free access if granted, and establish a session.
+ * POST /:token/accept - Accept an invitation into the signed-in account.
+ *
+ * The invitee first signs up (or signs in) with Clerk; the page then calls
+ * this. We attach the invitation's company, team, role and comped access to
+ * the Clerk-linked user, but only when that account's email (verified by
+ * Clerk) is the invited address, so a forwarded link can't be used by
+ * someone else. No password is set here: sign-in belongs to Clerk.
+ *
+ * /api/invitations is on the public allowlist (the GET above must work signed
+ * out), so this handler checks the Clerk session itself.
  */
 publicRouter.post('/:token/accept', async (req: Request, res: Response) => {
   const clientIp = req.ip || req.headers['x-forwarded-for']?.toString() || 'unknown';
@@ -282,10 +258,11 @@ publicRouter.post('/:token/accept', async (req: Request, res: Response) => {
   }
 
   try {
-    const parsed = acceptInviteSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ success: false, message: 'Invalid data. Password must be at least 8 characters.', errors: parsed.error.errors });
+    const signedIn = await resolveRequestUser(req);
+    if (!signedIn.ok) {
+      return res.status(signedIn.status).json({ success: false, needsSignIn: signedIn.status === 401, message: signedIn.message });
     }
+    const user = signedIn.user;
 
     const validation = await invitationService.validateToken(req.params.token);
     if (validation.status !== 'valid' || !validation.invitation) {
@@ -293,60 +270,58 @@ publicRouter.post('/:token/accept', async (req: Request, res: Response) => {
     }
     const invitation = validation.invitation;
 
-    // Guard against the email being claimed between invite and acceptance.
-    const existingUser = await storage.getUserByEmail(invitation.email);
-    if (existingUser) {
-      return res.status(409).json({ success: false, message: 'An account with this email already exists. Please log in instead.' });
+    if ((user.email || '').toLowerCase() !== invitation.email.toLowerCase()) {
+      return res.status(403).json({
+        success: false,
+        status: 'email_mismatch',
+        invitedEmail: invitation.email,
+        message: `This invitation is for ${invitation.email}. Sign in with that address (or add it to your account under Account & Security) to accept it.`,
+      });
     }
 
-    // Resolve a username: use the provided one (if free) or derive a unique one.
-    let username = parsed.data.username?.trim();
-    if (username) {
-      const taken = await storage.getUserByUsername(username);
-      if (taken) {
-        return res.status(409).json({ success: false, message: 'That username is already taken. Please choose another.' });
+    // Phase 1: one company per account. Joining a second company needs
+    // Clerk Organizations (Phase 2), so don't silently move someone.
+    if (invitation.organizationId && user.organizationId && user.organizationId !== invitation.organizationId) {
+      return res.status(409).json({
+        success: false,
+        status: 'other_company',
+        message: 'Your account already belongs to another company. Ask an administrator to move it.',
+      });
+    }
+
+    // Never downgrade: a super-admin stays one. Granting super-admin goes
+    // through Clerk metadata first, since that is what the server trusts.
+    let role = user.role;
+    if (user.role !== UserRole.ADMIN && invitation.role) {
+      if (invitation.role === UserRole.ADMIN) {
+        if (!user.clerkUserId) {
+          return res.status(409).json({ success: false, message: 'Account is not linked to a sign-in yet.' });
+        }
+        await setSuperAdmin(user.clerkUserId, true);
       }
-    } else {
-      username = await generateUniqueUsername(invitation.email);
+      role = invitation.role;
     }
 
-    const hashedPassword = await bcrypt.hash(parsed.data.password, BCRYPT_SALT_ROUNDS);
-
-    const user = await storage.createUser({
-      username,
-      email: invitation.email,
-      password: hashedPassword,
-      role: invitation.role,
-      organizationId: invitation.organizationId ?? undefined,
-      teamId: invitation.teamId ?? undefined,
-      firstName: parsed.data.firstName,
-      lastName: parsed.data.lastName,
-      emailVerified: true,          // Accepting the email invite proves ownership.
-      hasFreeAccess: invitation.isComped ?? false,
-      forcePasswordChange: false,   // The user just chose their own password.
+    const updated = await storage.updateUser(user.id, {
+      role,
+      organizationId: invitation.organizationId ?? user.organizationId ?? undefined,
+      teamId: invitation.teamId ?? user.teamId ?? undefined,
+      hasFreeAccess: user.hasFreeAccess || (invitation.isComped ?? false),
+      emailVerified: true,
     });
 
     await invitationService.markAccepted(invitation.id, user.id);
+    console.log(`[INVITATION] users.id ${user.id} accepted invitation ${invitation.id} (role ${role})`);
 
-    // Establish a session (mirrors the standard login flow).
-    (req.session as any).userId = user.id;
-    (req.session as any).username = user.username;
-    (req.session as any).userRole = user.role;
-
-    req.session.save((err) => {
-      if (err) {
-        console.error('[INVITATION] Error saving session after accept:', err);
-        // The account was still created successfully; ask the user to log in.
-        return res.status(200).json({ success: true, sessionEstablished: false, username: user.username });
-      }
-      res.status(201).json({
-        success: true,
-        sessionEstablished: true,
-        username: user.username,
-        role: user.role,
-      });
+    res.status(200).json({
+      success: true,
+      username: updated?.username ?? user.username,
+      role,
     });
   } catch (error) {
+    if (error instanceof ClerkAdminError) {
+      return res.status(502).json({ success: false, message: error.message });
+    }
     console.error('[INVITATION] Error accepting invitation:', error);
     res.status(500).json({ success: false, message: 'Error accepting invitation' });
   }

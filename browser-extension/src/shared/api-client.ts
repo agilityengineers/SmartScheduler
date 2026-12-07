@@ -1,5 +1,8 @@
-// API client for communicating with the SmartScheduler server
-// Uses cookie-based session auth with credentials: 'include'
+// API client for communicating with the SmartScheduler server.
+// Auth: a Clerk session token as `Authorization: Bearer`, supplied by the
+// background worker (see setTokenProvider). The extension shares the web
+// app's Clerk session through Clerk's sync host, so people sign in on the
+// website and the extension follows.
 
 import type { User, BookingLink, AvailabilitySlot, BookingRequest } from './types';
 
@@ -21,6 +24,13 @@ async function getBaseUrl(): Promise<string> {
   return PRODUCTION_BASE_URL;
 }
 
+let tokenProvider: (() => Promise<string | null>) | null = null;
+
+/** Called once by the background worker with a function that returns a fresh Clerk token. */
+export function setTokenProvider(provider: () => Promise<string | null>): void {
+  tokenProvider = provider;
+}
+
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const baseUrl = await getBaseUrl();
   const controller = new AbortController();
@@ -31,6 +41,8 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
       'Content-Type': 'application/json',
       ...(options.headers as Record<string, string> || {}),
     };
+    const token = tokenProvider ? await tokenProvider().catch(() => null) : null;
+    if (token) headers.Authorization = `Bearer ${token}`;
 
     const fetchOptions: RequestInit = {
       ...options,
@@ -85,21 +97,6 @@ export async function getCurrentUser(): Promise<User | null> {
       return null;
     }
     throw err;
-  }
-}
-
-export async function login(username: string, password: string): Promise<User> {
-  return apiFetch<User>('/api/login', {
-    method: 'POST',
-    body: JSON.stringify({ username, password }),
-  });
-}
-
-export async function logout(): Promise<void> {
-  try {
-    await apiFetch<void>('/api/logout', { method: 'POST' });
-  } catch {
-    // Ignore errors on logout — session may already be invalid
   }
 }
 

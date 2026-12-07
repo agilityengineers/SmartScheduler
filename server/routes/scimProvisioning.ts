@@ -1,4 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { inviteToSignUp } from '../auth/clerkAdmin';
+import { getBaseUrlForDomain } from '../utils/domainConfig';
 import { storage } from '../storage';
 import crypto from 'crypto';
 
@@ -105,7 +107,7 @@ router.post('/v2/Users', async (req: Request, res: Response) => {
     const lastName = scimUser.name?.familyName || '';
 
     // Check if user already exists
-    const existing = await storage.getUserByEmail(email);
+    const existing = await storage.getUserByEmailInsensitive(email);
     if (existing) {
       return res.status(409).json({
         schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
@@ -117,13 +119,23 @@ router.post('/v2/Users', async (req: Request, res: Response) => {
     const user = await storage.createUser({
       username,
       email,
-      password: crypto.randomBytes(32).toString('hex'), // Random password; user should reset via SSO
+      // No password: sign-in is Clerk's. The Clerk invitation below lets the
+      // person create their sign-in; on sign-up their verified email links
+      // them to this row (and its company).
+      password: null,
       firstName,
       lastName,
       displayName: scimUser.displayName || `${firstName} ${lastName}`.trim(),
       role: 'user',
       organizationId: config.organizationId,
     });
+
+    try {
+      await inviteToSignUp(email, `${getBaseUrlForDomain()}/sign-up`);
+    } catch (inviteError) {
+      // The account still exists; an admin can resend from User Management.
+      console.error(`[SCIM] users.id ${user.id} created, but the Clerk invitation failed:`, inviteError);
+    }
 
     // Update provisioned count
     await storage.updateScimConfig(config.id, {
@@ -162,7 +174,9 @@ router.put('/v2/Users/:id', async (req: Request, res: Response) => {
     if (scimUser.name?.givenName) updateData.firstName = scimUser.name.givenName;
     if (scimUser.name?.familyName) updateData.lastName = scimUser.name.familyName;
     if (scimUser.displayName) updateData.displayName = scimUser.displayName;
-    if (scimUser.emails?.[0]?.value) updateData.email = scimUser.emails[0].value;
+    // Clerk owns the email of a linked account (it's how they sign in, and
+    // Clerk verifies it); an unlinked one can still be corrected here.
+    if (scimUser.emails?.[0]?.value && !existingUser.clerkUserId) updateData.email = scimUser.emails[0].value;
     if (scimUser.active === false) updateData.role = 'user'; // Deactivated users
 
     const user = await storage.updateUser(userId, updateData);

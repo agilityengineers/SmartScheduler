@@ -70,8 +70,7 @@ export interface AuthState {
 export type ExtensionMessage =
   | { type: 'GET_AUTH_STATE' }
   | { type: 'AUTH_STATE'; payload: AuthState }
-  | { type: 'LOGIN'; payload: { username: string; password: string } }
-  | { type: 'LOGIN_RESULT'; payload: { success: boolean; error?: string; user?: User } }
+  | { type: 'OPEN_SIGN_IN' }
   | { type: 'LOGOUT' }
   | { type: 'LOGOUT_RESULT'; payload: { success: boolean } }
   | { type: 'GET_BOOKING_LINKS' }
