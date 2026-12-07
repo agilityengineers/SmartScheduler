@@ -7,6 +7,7 @@ import {
   settings
 } from '@shared/schema';
 import bcrypt from 'bcrypt';
+import { BOOTSTRAP_SCHEMA_SQL, BOOTSTRAP_TABLE_COUNT } from './bootstrapSchema';
 
 // Password hashing function using bcrypt
 async function hash(password: string): Promise<string> {
@@ -184,245 +185,22 @@ async function scopeBookingLinkSlugToOwner(): Promise<void> {
   }
 }
 
-// Create tables in the database. Runs only when the database is empty (see
-// checkTablesExist), as ONE batch that Postgres executes top to bottom inside
-// an implicit transaction: a statement that names a table created further down
-// fails with 42P01 and rolls the whole bootstrap back. Every column that
-// initDefaultData() reads through the Drizzle schema has to be here too.
+// Create every table on an empty database. Runs only when the database has no
+// tables yet (see checkTablesExist).
+//
+// The SQL comes from server/bootstrapSchema.ts, which is GENERATED from
+// shared/schema.ts by the same engine as `npm run db:push` — so a fresh
+// database boots with the full schema and no separate push. Do not hand-write
+// table SQL here: that copy drifted from the schema until an empty database
+// could not boot at all. After a schema change, regenerate with
+// `tsx server/scripts/generateBootstrapSchema.ts` (CI fails if you forget).
+//
+// It is sent as one batch, which Postgres runs in a single implicit
+// transaction: a failure leaves the database empty rather than half-built.
 async function createTables(): Promise<void> {
   try {
-    // Execute SQL statements to create tables
-    await db.execute(sql`
-      -- Users table
-      CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        username TEXT NOT NULL UNIQUE,
-        password TEXT NOT NULL,
-        email TEXT NOT NULL UNIQUE,
-        email_verified BOOLEAN DEFAULT FALSE,
-        first_name TEXT,
-        last_name TEXT,
-        display_name TEXT,
-        profile_picture TEXT,
-        avatar_color TEXT,
-        bio TEXT,
-        timezone TEXT DEFAULT 'UTC',
-        role TEXT NOT NULL DEFAULT 'user',
-        organization_id INTEGER,
-        team_id INTEGER,
-        stripe_customer_id TEXT CONSTRAINT users_stripe_customer_id_unique UNIQUE,
-        has_free_access BOOLEAN DEFAULT FALSE,
-        trial_ends_at TIMESTAMP,
-        force_password_change BOOLEAN DEFAULT FALSE
-      );
-
-      -- Organizations table
-      CREATE TABLE IF NOT EXISTS organizations (
-        id SERIAL PRIMARY KEY,
-        name TEXT NOT NULL,
-        description TEXT,
-        stripe_customer_id TEXT CONSTRAINT organizations_stripe_customer_id_unique UNIQUE,
-        trial_ends_at TIMESTAMP,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-
-      -- Teams table
-      CREATE TABLE IF NOT EXISTS teams (
-        id SERIAL PRIMARY KEY,
-        name TEXT NOT NULL,
-        organization_id INTEGER NOT NULL,
-        description TEXT,
-        stripe_customer_id TEXT CONSTRAINT teams_stripe_customer_id_unique UNIQUE,
-        trial_ends_at TIMESTAMP,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-
-      -- Calendar Integrations table
-      CREATE TABLE IF NOT EXISTS calendar_integrations (
-        id SERIAL PRIMARY KEY,
-        name TEXT,
-        type TEXT NOT NULL,
-        user_id INTEGER NOT NULL,
-        access_token TEXT,
-        refresh_token TEXT,
-        expires_at TIMESTAMP,
-        calendar_id TEXT,
-        last_synced TIMESTAMP,
-        settings JSONB DEFAULT '{}',
-        status TEXT,
-        scope TEXT,
-        error TEXT,
-        metadata JSONB DEFAULT '{}',
-        is_connected BOOLEAN DEFAULT FALSE,
-        is_primary BOOLEAN DEFAULT FALSE,
-        webhook_url TEXT,
-        api_key TEXT
-      );
-
-      -- Events table
-      CREATE TABLE IF NOT EXISTS events (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        start_time TIMESTAMP NOT NULL,
-        end_time TIMESTAMP NOT NULL,
-        timezone TEXT,
-        description TEXT,
-        location TEXT,
-        meeting_url TEXT,
-        is_all_day BOOLEAN DEFAULT FALSE,
-        status TEXT,
-        external_id TEXT,
-        calendar_type TEXT,
-        calendar_integration_id INTEGER,
-        attendees JSONB DEFAULT '[]',
-        reminders JSONB DEFAULT '[]',
-        visibility TEXT,
-        recurrence TEXT
-      );
-
-      -- Booking Links table
-      CREATE TABLE IF NOT EXISTS booking_links (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        slug TEXT NOT NULL,
-        duration INTEGER NOT NULL,
-        team_id INTEGER,
-        description TEXT,
-        is_team_booking BOOLEAN DEFAULT FALSE,
-        team_member_ids JSONB DEFAULT '[]',
-        assignment_method TEXT DEFAULT 'round-robin',
-        availability JSONB DEFAULT '{"window":30,"days":["1","2","3","4","5"],"hours":{"start":"09:00","end":"17:00"}}',
-        buffer_before INTEGER DEFAULT 0,
-        buffer_after INTEGER DEFAULT 0,
-        max_bookings_per_day INTEGER DEFAULT 0,
-        lead_time INTEGER DEFAULT 60,
-        meeting_type TEXT DEFAULT 'in-person',
-        location TEXT,
-        meeting_url TEXT,
-        start_time_increment INTEGER DEFAULT 30,
-        is_hidden BOOLEAN DEFAULT FALSE,
-        availability_schedule_id INTEGER,
-        brand_logo TEXT,
-        brand_color TEXT,
-        remove_branding BOOLEAN DEFAULT FALSE,
-        redirect_url TEXT,
-        confirmation_message TEXT,
-        confirmation_cta JSONB,
-        is_one_off BOOLEAN DEFAULT FALSE,
-        is_expired BOOLEAN DEFAULT FALSE,
-        require_payment BOOLEAN DEFAULT FALSE,
-        price INTEGER,
-        currency TEXT DEFAULT 'usd',
-        auto_create_meet_link BOOLEAN DEFAULT FALSE,
-        team_member_weights JSONB DEFAULT '{}',
-        max_bookings_per_week INTEGER DEFAULT 0,
-        max_bookings_per_month INTEGER DEFAULT 0,
-        is_collective BOOLEAN DEFAULT FALSE,
-        is_managed_template BOOLEAN DEFAULT FALSE,
-        managed_template_id INTEGER,
-        locked_fields JSONB DEFAULT '[]'
-      );
-
-      -- Add missing columns to booking_links for existing databases
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS meeting_type TEXT DEFAULT 'in-person';
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS location TEXT;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS meeting_url TEXT;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS start_time_increment INTEGER DEFAULT 30;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS availability_schedule_id INTEGER;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS brand_logo TEXT;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS brand_color TEXT;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS remove_branding BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS redirect_url TEXT;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS confirmation_message TEXT;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS confirmation_cta JSONB;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS is_one_off BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS is_expired BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS require_payment BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS price INTEGER;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS currency TEXT DEFAULT 'usd';
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS auto_create_meet_link BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS team_member_weights JSONB DEFAULT '{}';
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS max_bookings_per_week INTEGER DEFAULT 0;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS max_bookings_per_month INTEGER DEFAULT 0;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS is_collective BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS is_managed_template BOOLEAN DEFAULT FALSE;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS managed_template_id INTEGER;
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS locked_fields JSONB DEFAULT '[]';
-      ALTER TABLE booking_links ADD COLUMN IF NOT EXISTS availability JSONB DEFAULT '{"window":30,"days":["1","2","3","4","5"],"hours":{"start":"09:00","end":"17:00"}}';
-
-      -- Bookings table
-      CREATE TABLE IF NOT EXISTS bookings (
-        id SERIAL PRIMARY KEY,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        email TEXT NOT NULL,
-        name TEXT NOT NULL,
-        start_time TIMESTAMP NOT NULL,
-        end_time TIMESTAMP NOT NULL,
-        booking_link_id INTEGER NOT NULL,
-        status TEXT DEFAULT 'pending',
-        notes TEXT,
-        event_id INTEGER,
-        assigned_user_id INTEGER,
-        external_id TEXT
-      );
-
-      -- Attribution reference carried in from whoever linked the client here
-      -- (?external_id= / ?utm_content=). Echoed back on the booking webhook.
-      -- Must stay BELOW the CREATE TABLE above: this batch runs top to bottom,
-      -- and on an empty database an ALTER placed earlier fails with 42P01.
-      ALTER TABLE bookings ADD COLUMN IF NOT EXISTS external_id TEXT;
-
-      -- Auto-login tokens table
-      CREATE TABLE IF NOT EXISTS auto_login_tokens (
-        id SERIAL PRIMARY KEY,
-        token TEXT NOT NULL UNIQUE,
-        user_id INTEGER NOT NULL,
-        created_by_user_id INTEGER NOT NULL,
-        expires_at TIMESTAMP,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        revoked_at TIMESTAMP,
-        last_used_at TIMESTAMP,
-        use_count INTEGER DEFAULT 0,
-        label TEXT
-      );
-
-      -- Settings table
-      CREATE TABLE IF NOT EXISTS settings (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER NOT NULL UNIQUE,
-        default_reminders JSONB DEFAULT '[15]',
-        email_notifications BOOLEAN DEFAULT TRUE,
-        push_notifications BOOLEAN DEFAULT TRUE,
-        default_calendar TEXT,
-        default_calendar_integration_id INTEGER,
-        default_meeting_duration INTEGER DEFAULT 30,
-        show_declined_events BOOLEAN DEFAULT FALSE,
-        combined_view BOOLEAN DEFAULT TRUE,
-        preferred_timezone TEXT DEFAULT 'UTC',
-        working_hours JSONB DEFAULT '{"0":{"enabled":false,"start":"09:00","end":"17:00"},"1":{"enabled":true,"start":"09:00","end":"17:00"},"2":{"enabled":true,"start":"09:00","end":"17:00"},"3":{"enabled":true,"start":"09:00","end":"17:00"},"4":{"enabled":true,"start":"09:00","end":"17:00"},"5":{"enabled":true,"start":"09:00","end":"17:00"},"6":{"enabled":false,"start":"09:00","end":"17:00"}}',
-        time_format TEXT DEFAULT '12h',
-        time_blocks JSONB DEFAULT '[]',
-        metadata JSONB
-      );
-
-      -- Password reset tokens table. createIndexes() indexes it in the same
-      -- batch as every other hot-path index, so without it that whole batch
-      -- rolls back and a fresh database gets none of them.
-      CREATE TABLE IF NOT EXISTS password_reset_tokens (
-        id SERIAL PRIMARY KEY,
-        token TEXT NOT NULL CONSTRAINT password_reset_tokens_token_unique UNIQUE,
-        user_id INTEGER NOT NULL,
-        email TEXT NOT NULL,
-        expires_at TIMESTAMP NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        consumed BOOLEAN DEFAULT FALSE
-      );
-    `);
+    await pool.query(BOOTSTRAP_SCHEMA_SQL);
+    console.log(`✅ Created ${BOOTSTRAP_TABLE_COUNT} tables from the schema`);
   } catch (error) {
     console.error('❌ Error creating tables:', error);
     throw error;

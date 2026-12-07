@@ -15,6 +15,7 @@ SmartScheduler is a full-stack scheduling/calendar application with React fronte
 ```bash
 npm run dev              # Start development server (tsx watches server/index.ts)
 npm run db:push          # Push schema changes to database (drizzle-kit)
+tsx server/scripts/generateBootstrapSchema.ts   # Regenerate fresh-database SQL after editing shared/schema.ts
 npm run build            # Build client (Vite) and server (esbuild)
 npm run check            # TypeScript type checking
 npm start                # Run production build (requires DATABASE_URL)
@@ -97,6 +98,11 @@ tsx server/tests/<test-file>.ts
    - Public URLs resolve the owner first via `resolveUserByPath()` in `server/utils/pathUtils.ts`: the canonical `first.last` path (segments slugified, so "Dr. Nadine Richards" is `dr-nadine.richards`), then the pre-slugify form, then a bare username; callers 307 to the canonical form. `pathUtils.ts` is the only copy of path logic — the client gets URLs from `/api/booking/:id/url`, never by rebuilding them.
    - Support finds who holds a slug and releases it from **Admin → Booking Links** (`server/routes/adminBookingLinks.ts`, audit-logged), or against production with `tsx server/scripts/inspectBookingSlug.ts <slug>` and `tsx server/scripts/releaseBookingSlug.ts <slug> --owner <id|username|email> --confirm`.
    - Checks: `tsx server/tests/bookingSlugScopeTest.ts`.
+
+9. **A fresh database is built from `server/bootstrapSchema.ts`, which is generated — never hand-edit it.** On an empty database `createTables()` in `server/initDB.ts` runs that file's SQL: every table in `shared/schema.ts`, produced by the same engine as `npm run db:push`, so a new database boots fully usable with no separate push.
+   - **After any change to `shared/schema.ts`, run `tsx server/scripts/generateBootstrapSchema.ts` and commit the result.** CI runs it with `--check` and fails if the file is stale.
+   - It only runs when the database has no tables. An EXISTING database still gets schema changes from `npm run db:push`; the bootstrap never alters tables that are already there.
+   - Do not put table SQL back into `initDB.ts`. The hand-written copy that used to live there drifted from the schema until an empty database could not boot (it altered `bookings` before creating it, and was missing columns and tables the boot sequence reads).
 
 ## Environment Variables
 
