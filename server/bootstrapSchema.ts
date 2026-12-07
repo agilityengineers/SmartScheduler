@@ -641,4 +641,66 @@ CREATE TABLE IF NOT EXISTS "workflows" (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS "idx_booking_links_user_slug" ON "booking_links" USING btree ("user_id","slug");
+
+CREATE INDEX IF NOT EXISTS "idx_booking_links_user" ON "booking_links" USING btree ("user_id");
+
+CREATE INDEX IF NOT EXISTS "idx_booking_links_slug" ON "booking_links" USING btree ("slug");
+
+CREATE INDEX IF NOT EXISTS "idx_booking_links_team" ON "booking_links" USING btree ("team_id");
+
+CREATE INDEX IF NOT EXISTS "idx_bookings_link_time" ON "bookings" USING btree ("booking_link_id","start_time");
+
+CREATE INDEX IF NOT EXISTS "idx_bookings_assigned" ON "bookings" USING btree ("assigned_user_id");
+
+CREATE INDEX IF NOT EXISTS "idx_bookings_email" ON "bookings" USING btree ("email");
+
+CREATE INDEX IF NOT EXISTS "idx_integrations_user_type" ON "calendar_integrations" USING btree ("user_id","type");
+
+CREATE INDEX IF NOT EXISTS "idx_events_user_dates" ON "events" USING btree ("user_id","start_time","end_time");
+
+CREATE INDEX IF NOT EXISTS "idx_events_calendar_integration" ON "events" USING btree ("calendar_integration_id");
+
+CREATE INDEX IF NOT EXISTS "idx_events_external" ON "events" USING btree ("external_id","calendar_type");
+
+CREATE INDEX IF NOT EXISTS "idx_password_reset_tokens_user" ON "password_reset_tokens" USING btree ("user_id");
+
+CREATE INDEX IF NOT EXISTS "idx_password_reset_tokens_token" ON "password_reset_tokens" USING btree ("token");
+
+CREATE INDEX IF NOT EXISTS "idx_password_reset_tokens_expiry" ON "password_reset_tokens" USING btree ("expires_at");
+
+CREATE INDEX IF NOT EXISTS "idx_settings_user" ON "settings" USING btree ("user_id");
+
+CREATE INDEX IF NOT EXISTS "idx_teams_organization" ON "teams" USING btree ("organization_id");
+
+CREATE INDEX IF NOT EXISTS "idx_users_organization" ON "users" USING btree ("organization_id");
+
+CREATE INDEX IF NOT EXISTS "idx_users_team" ON "users" USING btree ("team_id");
+
+CREATE INDEX IF NOT EXISTS "idx_users_email" ON "users" USING btree ("email");
+
+CREATE INDEX IF NOT EXISTS "idx_users_role" ON "users" USING btree ("role");
 `;
+
+// Every non-unique index above, one statement each. createIndexes() in initDB.ts
+// runs these on every boot, so they also reach databases that already exist.
+export const BOOTSTRAP_INDEX_STATEMENTS: readonly string[] = [
+  `CREATE INDEX IF NOT EXISTS "idx_booking_links_user" ON "booking_links" USING btree ("user_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_booking_links_slug" ON "booking_links" USING btree ("slug");`,
+  `CREATE INDEX IF NOT EXISTS "idx_booking_links_team" ON "booking_links" USING btree ("team_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_bookings_link_time" ON "bookings" USING btree ("booking_link_id","start_time");`,
+  `CREATE INDEX IF NOT EXISTS "idx_bookings_assigned" ON "bookings" USING btree ("assigned_user_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_bookings_email" ON "bookings" USING btree ("email");`,
+  `CREATE INDEX IF NOT EXISTS "idx_integrations_user_type" ON "calendar_integrations" USING btree ("user_id","type");`,
+  `CREATE INDEX IF NOT EXISTS "idx_events_user_dates" ON "events" USING btree ("user_id","start_time","end_time");`,
+  `CREATE INDEX IF NOT EXISTS "idx_events_calendar_integration" ON "events" USING btree ("calendar_integration_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_events_external" ON "events" USING btree ("external_id","calendar_type");`,
+  `CREATE INDEX IF NOT EXISTS "idx_password_reset_tokens_user" ON "password_reset_tokens" USING btree ("user_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_password_reset_tokens_token" ON "password_reset_tokens" USING btree ("token");`,
+  `CREATE INDEX IF NOT EXISTS "idx_password_reset_tokens_expiry" ON "password_reset_tokens" USING btree ("expires_at");`,
+  `CREATE INDEX IF NOT EXISTS "idx_settings_user" ON "settings" USING btree ("user_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_teams_organization" ON "teams" USING btree ("organization_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_users_organization" ON "users" USING btree ("organization_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_users_team" ON "users" USING btree ("team_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_users_email" ON "users" USING btree ("email");`,
+  `CREATE INDEX IF NOT EXISTS "idx_users_role" ON "users" USING btree ("role");`,
+];

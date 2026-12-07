@@ -63,8 +63,14 @@ async function render(): Promise<string> {
     throw new Error('generateBootstrapSchema: the schema produced no statements');
   }
 
-  const sqlText = statements.map(makeIdempotent).map(withTerminator).join('\n\n');
+  const idempotent = statements.map(makeIdempotent).map(withTerminator);
+  const sqlText = idempotent.join('\n\n');
   const tableCount = statements.filter((s) => s.trim().startsWith('CREATE TABLE')).length;
+  // Plain (non-unique) indexes, one statement per entry. initDB.ts re-runs these
+  // on every boot so an existing database that never sees `db:push` still gets
+  // them. Unique indexes are constraints, not tuning: each needs its own
+  // migration step (see scopeBookingLinkSlugToOwner), so they are left out.
+  const indexStatements = idempotent.filter((s) => s.startsWith('CREATE INDEX IF NOT EXISTS '));
 
   return [
     '// GENERATED FILE — do not edit by hand.',
@@ -79,6 +85,12 @@ async function render(): Promise<string> {
     `export const BOOTSTRAP_TABLE_COUNT = ${tableCount};`,
     '',
     `export const BOOTSTRAP_SCHEMA_SQL = \`\n${escapeForTemplateLiteral(sqlText)}\n\`;`,
+    '',
+    '// Every non-unique index above, one statement each. createIndexes() in initDB.ts',
+    '// runs these on every boot, so they also reach databases that already exist.',
+    'export const BOOTSTRAP_INDEX_STATEMENTS: readonly string[] = [',
+    ...indexStatements.map((s) => `  \`${escapeForTemplateLiteral(s)}\`,`),
+    '];',
     '',
   ].join('\n');
 }

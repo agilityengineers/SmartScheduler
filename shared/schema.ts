@@ -1,4 +1,4 @@
-import { pgTable, text, varchar, serial, integer, boolean, timestamp, jsonb, json, real, date, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, serial, integer, boolean, timestamp, jsonb, json, real, date, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -60,7 +60,12 @@ export const users = pgTable("users", {
   hasFreeAccess: boolean("has_free_access").default(false), // For users with admin-granted free access
   trialEndsAt: timestamp("trial_ends_at"), // When the user's trial ends
   forcePasswordChange: boolean("force_password_change").default(false), // Force user to change password on next login
-});
+}, (table) => [
+  index("idx_users_organization").on(table.organizationId),
+  index("idx_users_team").on(table.teamId),
+  index("idx_users_email").on(table.email),
+  index("idx_users_role").on(table.role),
+]);
 
 export const insertUserSchema = createInsertSchema(users).pick({
   username: true,
@@ -115,7 +120,9 @@ export const teams = pgTable("teams", {
   trialEndsAt: timestamp("trial_ends_at"), // When the team's trial ends
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_teams_organization").on(table.organizationId),
+]);
 
 export const insertTeamSchema = createInsertSchema(teams).pick({
   name: true,
@@ -145,7 +152,9 @@ export const calendarIntegrations = pgTable("calendar_integrations", {
   status: text("status"),
   scope: text("scope"),
   error: text("error"),
-});
+}, (table) => [
+  index("idx_integrations_user_type").on(table.userId, table.type),
+]);
 
 export const insertCalendarIntegrationSchema = createInsertSchema(calendarIntegrations).pick({
   userId: true,
@@ -183,7 +192,11 @@ export const events = pgTable("events", {
   recurrence: text("recurrence"), // RRULE format
   status: text("status"),
   visibility: text("visibility"),
-});
+}, (table) => [
+  index("idx_events_user_dates").on(table.userId, table.startTime, table.endTime),
+  index("idx_events_calendar_integration").on(table.calendarIntegrationId),
+  index("idx_events_external").on(table.externalId, table.calendarType),
+]);
 
 export const insertEventSchema = createInsertSchema(events).pick({
   userId: true,
@@ -275,6 +288,9 @@ export const bookingLinks = pgTable("booking_links", {
   roundRobinGroups: jsonb("round_robin_groups").default([]), // Array of groups: [{name, memberIds}] - one member selected from each group
 }, (table) => [
   uniqueIndex("idx_booking_links_user_slug").on(table.userId, table.slug),
+  index("idx_booking_links_user").on(table.userId),
+  index("idx_booking_links_slug").on(table.slug),
+  index("idx_booking_links_team").on(table.teamId),
 ]);
 
 // Create insert schema directly from schema object without using pick
@@ -323,7 +339,11 @@ export const bookings = pgTable("bookings", {
   // email matching — which breaks when someone books with a different address.
   externalId: text("external_id"),
   createdAt: timestamp("created_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_bookings_link_time").on(table.bookingLinkId, table.startTime),
+  index("idx_bookings_assigned").on(table.assignedUserId),
+  index("idx_bookings_email").on(table.email),
+]);
 
 export const insertBookingSchema = createInsertSchema(bookings).pick({
   bookingLinkId: true,
@@ -383,7 +403,9 @@ export const settings = pgTable("settings", {
   timeFormat: text("time_format").default("12h"), // 12h or 24h
   timeBlocks: jsonb("time_blocks").default([]), // Array of time blocks for unavailability
   metadata: jsonb("metadata"), // Additional metadata (onboarding progress, etc.)
-});
+}, (table) => [
+  index("idx_settings_user").on(table.userId),
+]);
 
 export const insertSettingsSchema = createInsertSchema(settings).pick({
   userId: true,
@@ -568,7 +590,11 @@ export const passwordResetTokens = pgTable("password_reset_tokens", {
   expiresAt: timestamp("expires_at").notNull(),
   createdAt: timestamp("created_at").defaultNow(),
   consumed: boolean("consumed").default(false),
-});
+}, (table) => [
+  index("idx_password_reset_tokens_user").on(table.userId),
+  index("idx_password_reset_tokens_token").on(table.token),
+  index("idx_password_reset_tokens_expiry").on(table.expiresAt),
+]);
 
 export const insertPasswordResetTokenSchema = createInsertSchema(passwordResetTokens).pick({
   token: true,

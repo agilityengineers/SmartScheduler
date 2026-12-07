@@ -7,7 +7,7 @@ import {
   settings
 } from '@shared/schema';
 import bcrypt from 'bcrypt';
-import { BOOTSTRAP_SCHEMA_SQL, BOOTSTRAP_TABLE_COUNT } from './bootstrapSchema';
+import { BOOTSTRAP_SCHEMA_SQL, BOOTSTRAP_TABLE_COUNT, BOOTSTRAP_INDEX_STATEMENTS } from './bootstrapSchema';
 
 // Password hashing function using bcrypt
 async function hash(password: string): Promise<string> {
@@ -30,10 +30,10 @@ export async function initializeDatabase(): Promise<void> {
       await ensureNewTablesExist();
     }
 
-    // Ensure performance indexes exist on every boot (idempotent). These are the
-    // production apply path for the hot-table indexes: the Replit deploy runs
-    // `node dist/index.js` without `drizzle-kit push`, so schema-level indexes
-    // would otherwise never be created.
+    // Ensure performance indexes exist on every boot (idempotent). This is the
+    // production apply path for the indexes declared in shared/schema.ts: the
+    // Replit deploy runs `node dist/index.js` without `drizzle-kit push`, so on
+    // an existing database they would otherwise never be created.
     await createIndexes();
 
     // Booking-link slugs are unique per owner, not platform-wide. Idempotent
@@ -120,42 +120,35 @@ async function ensureNewTablesExist(): Promise<void> {
   }
 }
 
-// Ensure hot-path indexes exist. Idempotent (IF NOT EXISTS) and never throws —
-// a failed index must not block application startup.
+// Ensure the schema's performance indexes exist. Idempotent (IF NOT EXISTS) and
+// never throws — a failed index must not block application startup.
+//
+// The statements are GENERATED from the index() declarations in
+// shared/schema.ts (server/bootstrapSchema.ts), so this list cannot drift from
+// the schema. That matters in both directions: an index made here but missing
+// from the schema is one `npm run db:push` DROPs, leaving the hot tables on
+// full scans until the next boot; one in the schema but not made here never
+// reaches a database that is deployed without a push. To add an index, declare
+// it in shared/schema.ts and regenerate — do not write CREATE INDEX here.
+//
+// Each statement runs on its own, so one that cannot apply (say, a table an old
+// database does not have yet) does not take the others down with it.
 async function createIndexes(): Promise<void> {
-  try {
-    await db.execute(sql`
-      -- Events
-      CREATE INDEX IF NOT EXISTS idx_events_user_dates ON events(user_id, start_time, end_time);
-      CREATE INDEX IF NOT EXISTS idx_events_calendar_integration ON events(calendar_integration_id);
-      CREATE INDEX IF NOT EXISTS idx_events_external ON events(external_id, calendar_type);
-      -- Bookings
-      CREATE INDEX IF NOT EXISTS idx_bookings_link_time ON bookings(booking_link_id, start_time);
-      CREATE INDEX IF NOT EXISTS idx_bookings_assigned ON bookings(assigned_user_id);
-      CREATE INDEX IF NOT EXISTS idx_bookings_email ON bookings(email);
-      -- Calendar integrations
-      CREATE INDEX IF NOT EXISTS idx_integrations_user_type ON calendar_integrations(user_id, type);
-      -- Users
-      CREATE INDEX IF NOT EXISTS idx_users_organization ON users(organization_id);
-      CREATE INDEX IF NOT EXISTS idx_users_team ON users(team_id);
-      CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-      CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
-      -- Booking links
-      CREATE INDEX IF NOT EXISTS idx_booking_links_user ON booking_links(user_id);
-      CREATE INDEX IF NOT EXISTS idx_booking_links_slug ON booking_links(slug);
-      CREATE INDEX IF NOT EXISTS idx_booking_links_team ON booking_links(team_id);
-      -- Settings
-      CREATE INDEX IF NOT EXISTS idx_settings_user ON settings(user_id);
-      -- Password reset tokens
-      CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens(user_id);
-      CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_token ON password_reset_tokens(token);
-      CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expiry ON password_reset_tokens(expires_at);
-      -- Teams
-      CREATE INDEX IF NOT EXISTS idx_teams_organization ON teams(organization_id);
-    `);
-    console.log('✅ Performance indexes ensured');
-  } catch (error) {
-    console.error('⚠️ Error ensuring performance indexes (continuing):', error);
+  const failed: string[] = [];
+  for (const statement of BOOTSTRAP_INDEX_STATEMENTS) {
+    try {
+      await pool.query(statement);
+    } catch (error) {
+      failed.push(`${statement} → ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (failed.length === 0) {
+    console.log(`✅ Performance indexes ensured (${BOOTSTRAP_INDEX_STATEMENTS.length})`);
+  } else {
+    console.error(
+      `⚠️ ${failed.length} of ${BOOTSTRAP_INDEX_STATEMENTS.length} performance indexes could not be ensured (continuing):\n  ` +
+      failed.join('\n  ')
+    );
   }
 }
 
