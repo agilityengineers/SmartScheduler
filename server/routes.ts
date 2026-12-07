@@ -208,13 +208,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
     <priority>1.0</priority>
   </url>
   <url>
-    <loc>${baseUrl}/login</loc>
+    <loc>${baseUrl}/sign-in</loc>
     <lastmod>${now}</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>${baseUrl}/register</loc>
+    <loc>${baseUrl}/sign-up</loc>
     <lastmod>${now}</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>

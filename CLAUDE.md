@@ -56,7 +56,7 @@ tsx server/tests/<test-file>.ts
 
 ## Key Patterns
 
-**Authentication:** Session-based (not JWT). User ID in `req.session.userId`. Roles: `ADMIN`, `COMPANY_ADMIN`, `TEAM_MANAGER`, `USER`. Middleware: `adminOnly`, `adminAndCompanyAdmin`, `managerAndAbove`.
+**Authentication:** Clerk (see "Sign-in (Clerk)" below). Handlers read `req.userId`, `req.userRole`, `req.organizationId`, `req.teamId`, never `req.session.userId` (express-session now only holds `entryDomain`). Roles: `ADMIN`, `COMPANY_ADMIN`, `TEAM_MANAGER`, `USER`. Middleware: `adminOnly`, `adminAndCompanyAdmin`, `managerAndAbove`.
 
 **Database Access:** Always use `storage` interface, never directly access PostgresStorage/MemStorage. Switch controlled by `USE_POSTGRES=true` or `NODE_ENV=production`.
 
@@ -98,9 +98,22 @@ tsx server/tests/<test-file>.ts
    - Support finds who holds a slug and releases it from **Admin → Booking Links** (`server/routes/adminBookingLinks.ts`, audit-logged), or against production with `tsx server/scripts/inspectBookingSlug.ts <slug>` and `tsx server/scripts/releaseBookingSlug.ts <slug> --owner <id|username|email> --confirm`.
    - Checks: `tsx server/tests/bookingSlugScopeTest.ts`.
 
+9. **Sign-in (Clerk).** Phase 1 is in place; Phase 2 (Clerk Organizations, one login across several company workspaces) is NOT started and needs the owner's approval. Plan and audit: `docs/clerk-migration-plan.md`.
+   - **Server:** `clerkMiddleware` runs on `/api` only; `apiAuthGuard` then requires a signed-in, linked, active user on every `/api` path except `PUBLIC_API_PREFIXES` in `server/auth/clerkAuth.ts`. **A new public endpoint must be added to that list**; anything else is protected by default. Public booking pages and embeds never see Clerk.
+   - **Linking:** `users.clerk_user_id` ↔ Clerk user; Clerk `external_id` = `users.id`. First request (or the `user.created` webhook) links by clerk id → external id → verified email, or creates the row (`server/auth/clerkUserSync.ts`). Every other table stays keyed to `users.id`; `organization_id`/`team_id` are untouched.
+   - **Super-admin** is `publicMetadata.role = "super_admin"` in Clerk, read from the session token's `metadata` claim. A DB `role='admin'` without it is treated as `user`. Grant/revoke through `server/auth/clerkAdmin.ts` (the admin user editor does this).
+   - **Deleting a user** soft-deletes (`users.deactivated_at`), disconnects their calendars and hides their booking pages; bookings stay.
+   - **Webhook:** `POST /api/webhooks/clerk` (`server/routes/clerkWebhook.ts`), Svix-verified over the raw body with `CLERK_WEBHOOK_SIGNING_SECRET`.
+   - **Calendar OAuth** (Google/Outlook/Zoom) uses HMAC-signed `state` (`server/auth/oauthState.ts`); calendar tokens are unrelated to Clerk sign-in.
+   - **Client:** `client/src/lib/auth.tsx` (Clerk is mounted except on invitee pages; same-origin `/api` fetches carry a Bearer token), `requireAuth()` guards app pages in `App.tsx`. Use Clerk's components for any auth UI; no custom auth screens. Sign-in methods come from the Clerk dashboard; never hard-code them.
+   - **Session token claims** (Clerk dashboard → Sessions): `email`, `metadata`, `username`, `first_name`, `last_name`, `external_id`. The server relies on them.
+   - Checks: `tsx server/tests/clerkAuthTest.ts`, `tsx server/tests/clerkMigrationTest.ts`. Migrating users: `tsx server/scripts/migrateUsersToClerk.ts` (dry run; `--live` with the real secret key).
+
 ## Environment Variables
 
-**Required:** `DATABASE_URL`, `SESSION_SECRET`
+**Required:** `DATABASE_URL`, `SESSION_SECRET`, `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `CLERK_WEBHOOK_SIGNING_SECRET` (production refuses to start without the first two Clerk keys)
+
+**Clerk (optional):** `CLERK_JWT_KEY` (verify sessions locally, no network), `CLERK_AUTHORIZED_PARTIES` (extra allowed origins, comma-separated, e.g. the browser extension's `chrome-extension://<id>`), `OAUTH_STATE_SECRET` (defaults to `SESSION_SECRET`)
 
 **Email:** `SENDGRID_API_KEY`, `FROM_EMAIL`
 
@@ -112,7 +125,7 @@ tsx server/tests/<test-file>.ts
 
 ## Key Files
 
-- `server/routes.ts:67-108` - Auth middleware (`authMiddleware`)
+- `server/auth/clerkAuth.ts` - Auth middleware (`authMiddleware`, `apiAuthGuard`, public `/api` allowlist)
 - `server/routes.ts:110-127` - Role-based middleware (`roleCheck`, `adminOnly`, etc.)
 - `shared/schema.ts` - Database schema with all Drizzle table definitions
 - `client/src/context/UserContext.tsx` - Client auth state
@@ -145,6 +158,10 @@ Items intentionally deferred from the production-readiness pass. Do these before
 1. `client/index.html` now has ONE inline `<script>` block: the service-worker registration (~line 23). Removing `'unsafe-inline'` breaks it unless it is converted to a per-request **nonce** (so `index.html` must be templated per request, not served static) or a static **hash**. The third-party chat widget that used to be the second inline block has been removed — see below.
 2. **Chat widget: DECIDED, removed.** The `myagencycoach.agency` widget was deleted from `client/index.html`. Production CSP was already refusing to load its `embed.js` (see `attached_assets/Pasted--index-56-*.txt`), so it had been dead on the deployed site while still exposing an undisclosed third-party dependency. Do NOT re-add it without a supply-chain/privacy review and the matching `scriptSrc`/`connectSrc`/`imgSrc` allowlist entries.
 3. `'unsafe-eval'`: the built bundle has 0 `eval(` calls so it is likely removable, but confirm no dependency uses `new Function()` first.
+
+**Clerk sources** (`clerkCspSources()` in `server/auth/clerkAuth.ts`) are added to `script-src`/`connect-src`/`frame-src`/`worker-src`, derived from `CLERK_PUBLISHABLE_KEY` so they follow the dev→prod key swap. Verified under the production policy: Clerk sign-in, sign-out and API calls run with no Clerk violations.
+
+**Known, pre-existing:** `client/index.html` loads the Inter font from `fonts.googleapis.com`, which `style-src` blocks in production (so production falls back to the system font). Either self-host the font or allow `https://fonts.googleapis.com` (style-src) and `https://fonts.gstatic.com` (font-src). That's a product decision; it's not related to Clerk.
 
 **How to verify:** `npm run build` then `npm start`, load the app in a real browser with devtools open, and confirm zero CSP violations and full functionality. (Dev mode does not enforce CSP.)
 

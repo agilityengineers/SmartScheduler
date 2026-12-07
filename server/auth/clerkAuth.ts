@@ -227,14 +227,17 @@ export function clerkFrontendApiOrigin(publishableKey: string | undefined = proc
 
 /**
  * CSP sources Clerk's browser SDK needs, per Clerk's CSP guide: its script and
- * API on the Frontend API host, Cloudflare Turnstile for bot protection, and
- * blob: workers. Profile images come from img.clerk.com (covered by https:).
+ * API on the Frontend API host, Cloudflare Turnstile and Clerk Protect for bot
+ * protection, and blob: workers. Profile images come from img.clerk.com (covered by https:).
  */
 export function clerkCspSources() {
   const fapi = clerkFrontendApiOrigin();
   const turnstile = 'https://challenges.cloudflare.com';
+  // Clerk's bot-protection script (found by loading sign-in under the
+  // production policy; the CSP guide doesn't list it yet).
+  const protect = 'https://cdn.protect.clerk.com';
   return {
-    scriptSrc: [fapi, turnstile].filter(Boolean) as string[],
+    scriptSrc: [fapi, turnstile, protect].filter(Boolean) as string[],
     connectSrc: [fapi, 'https://clerk-telemetry.com'].filter(Boolean) as string[],
     frameSrc: [turnstile],
     workerSrc: ["'self'", 'blob:'],

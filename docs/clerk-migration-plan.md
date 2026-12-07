@@ -4,6 +4,8 @@ _Smart-Scheduler.ai · Clerk application "Smart Scheduler" · development instan
 
 This is the Step 1 audit, updated for the two-phase brief: **Phase 1** covers sign-up, sign-in, route protection, user sync and migration. **Phase 2** covers Organizations and doesn't start until it's approved.
 
+> **Status (Dec 2026):** Phase 1 is built on the development instance and tested in a browser against it: sign-up and sign-in screens, protected pages and API, sign-out, first-sign-in linking, invitee pages without Clerk. The migration script is written and tested against a fake Clerk, but **not run** (it needs the secret key). Phase 2 is not started. Sections 8 and 9 below are current.
+
 ---
 
 ## 1. Current stack
@@ -137,25 +139,51 @@ It uses a company ID on records, and only one per person. `users.organization_id
 
 ## 8. Already built: flags for user records and calendar connections
 
-**Changed in the Clerk development instance** (dashboard only; no app data touched):
-- **Organizations:** "force organization selection" is now **off**, which Phase 1 needs, or every new user would be pushed to create a workspace. The member cap went from 5 to unlimited. Organizations stay enabled in Clerk, but the app shows no workspace UI until Phase 2.
-- **Two-factor:** authenticator app and backup codes are on.
-- **Passkeys:** on, including passkey sign-in.
-- **Branding:** "Secured by Clerk" is hidden.
-- **Paths:** `/sign-in`, `/sign-up`, and `/` as the home page.
-- **Session token:** now includes `metadata` (the user's public metadata) and `email`, so the server can check super-admin without an extra call to Clerk.
+### Clerk development instance (dashboard settings, no app data)
+- **Organizations:** "force organization selection" is **off** (otherwise every new user would be pushed to create a workspace). The member cap went from 5 to unlimited. Organizations stay enabled in Clerk, but the app shows no workspace UI until Phase 2.
+- **Two-factor:** authenticator app and backup codes on. **Passkeys:** on, including passkey sign-in.
+- **Branding:** "Secured by Clerk" hidden. (The orange "Development mode" strip only shows on development instances.)
+- **Paths:** `/sign-in`, `/sign-up`, `/` as home.
+- **Session token claims:** `email`, `metadata`, `username`, `first_name`, `last_name`, `external_id`. The server uses them to check super-admin and to link a person correctly even when Clerk's API can't be reached. **Copy these to the production instance** (Sessions → Customize session token).
 
-**Changed in the code so far:** `@clerk/express`, `@clerk/react` and the dev-only `@clerk/testing` were added to `package.json`. **No code touching user records or calendar connections exists yet.**
+### What touches existing user records
+| Change | What happens to existing data |
+|---|---|
+| Schema | Additive only: `clerk_user_id` (unique), `deactivated_at`; `password` made nullable. No existing value changes. Applied on boot by `linkUsersToClerk()` and in `migrations/0009_link_users_to_clerk.sql`. |
+| Linking on first sign-in | Sets `clerk_user_id`; fills **only empty** first/last name and picture; marks the email verified. Matches by Clerk ID, then `external_id` (= `users.id`, set by the migration), then **verified** email ignoring case. An unverified email that matches an existing account is refused (409), so nobody can claim someone else's account by typing their address. |
+| Webhook `user.updated` | Clerk becomes the source of truth for email (only if verified and not used by another account), names and picture. |
+| Super-admin | Stored as `publicMetadata.role = "super_admin"` in Clerk. On first link, a pre-Clerk `role='admin'` is copied into Clerk. After that, a DB `admin` without the Clerk flag is treated as a normal user. |
+| Webhook `user.deleted` / admin delete | **Soft delete:** sets `deactivated_at`, hides the person's booking pages and drops them from round-robin, and **disconnects their calendars, erasing the stored Google/Microsoft/Zoom tokens** (revoked at Google/Zoom where possible). Bookings, event types and the row are kept. Erased tokens can't be restored: if the person returns, they reconnect calendars. |
+| Migration script | Writes `clerk_user_id` only. Password hashes are **copied** to Clerk (bcrypt), not removed from our table. |
+| Retired | `/api/login`, `/api/register`, password reset/change and `/api/logout` now answer 410. Their pages redirect to Clerk's. |
+| Invitations | Accepted into the signed-in Clerk account; applies the invited role, company, team and comped access. Never downgrades a super-admin; refuses to move someone already in another company (that is Phase 2). |
+| SCIM | New accounts get no password plus a Clerk invitation; Clerk owns the email of linked accounts. |
 
-**What Phase 1 will do to existing user records:**
-- **Schema:** additive columns only (`clerk_user_id`, `deactivated_at`), and `password` made nullable. No existing value changes.
-- **Migration script:** writes `clerk_user_id` only. Our stored password hashes stay in place until production cutover is confirmed.
-- **Webhook `user.updated`:** keeps `email`, `first_name`, `last_name` and `profile_picture` in sync from Clerk, which becomes the source of truth for them.
-- **Webhook `user.deleted`:** sets `deactivated_at`, deactivates the person's booking links, and **disconnects their calendar connections, erasing the stored Google/Microsoft/Zoom tokens.** We shouldn't keep using a deleted person's calendar access, but erased tokens can't be restored. If the person comes back, they reconnect their calendars. Bookings and the user row are kept.
+### What touches calendar connections
+Only the **connect** flow changed: the OAuth `state` sent to Google, Microsoft and Zoom is now HMAC-signed with a 15-minute expiry and carries `users.id`, so the callback no longer depends on a session cookie (and can't be finished into someone else's account). Stored tokens, refresh, the sync job and the `calendar_integrations` rows are untouched, except for the deletion case above. Calendar tokens and Clerk sign-in are unrelated, so signing in with Google through Clerk doesn't affect a connected Google Calendar. The migration test checks a connection is byte-for-byte unchanged afterwards.
 
-**What Phase 1 will do to calendar connections:** only the connect flow changes (the signed OAuth `state`). Stored tokens, refresh logic, the sync job and the `calendar_integrations` rows are untouched, apart from the deletion case above.
+### Things worth knowing
+- **Auto-login links** still work (each use mints a single-use, 5-minute Clerk sign-in ticket). Like before they skip the password, and Clerk tickets also **skip two-factor**: treat them as credentials.
+- **Company/team sign-up** (creating a company during registration) is gone with the old register page; companies are created by admins until Phase 2.
+- **Passwords:** the instance requires 15 characters. Migrated users keep their current password, whatever its length; the rule applies when they next change it.
+- **Usernames** Clerk rejects (dots, "@", under 4 characters, digits only) are renamed for Clerk; the migration report lists each one. Their SmartScheduler username and booking URLs don't change.
+- **Browser extension** no longer has its own login form. People sign in on the website and the extension shares that session (Clerk sync host). Not testable here; see section 9.
 
 ## 9. Needed from you
 
-- **The development secret key.** It's entered through a secure form. The value never appears in chat or in the repository; it's saved on this cloud environment and injected into requests to `api.clerk.com`.
-- **Later, for production:** the Replit secrets `CLERK_PUBLISHABLE_KEY`, `VITE_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` and `CLERK_WEBHOOK_SIGNING_SECRET`, plus the webhook endpoint in the Clerk dashboard. Exact values come with Step 3.
+**To finish development testing**
+1. **Clerk webhook (development):** Dashboard → Webhooks → Add endpoint. URL: `{your dev app URL}/api/webhooks/clerk`. Events: `user.created`, `user.updated`, `user.deleted`, `organization.*`, `organizationMembership.*`. Put its signing secret in the environment as `CLERK_WEBHOOK_SIGNING_SECRET`.
+2. **Secrets** (Replit Secrets): `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `CLERK_WEBHOOK_SIGNING_SECRET`. `VITE_CLERK_PUBLISHABLE_KEY` is **not** needed: the browser gets the key from the server at runtime.
+3. **Run the migration against development first**, with the dev secret key:
+   - `tsx server/scripts/migrateUsersToClerk.ts` (dry run, writes a CSV)
+   - `tsx server/scripts/migrateUsersToClerk.ts --live --limit 5`
+   - then without `--limit`.
+
+   Send me the CSV rows marked `failed`.
+4. **Extension:** after loading or publishing it, add `chrome-extension://<extension-id>` to the instance's allowed origins (Backend API, needs the secret key; see the command below) and to `CLERK_AUTHORIZED_PARTIES`. Build it with `VITE_CLERK_PUBLISHABLE_KEY` and `VITE_CLERK_SYNC_HOST` (see `browser-extension/.env.example`).
+
+   ```bash
+   curl -X PATCH https://api.clerk.com/v1/instance -H "Authorization: Bearer $CLERK_SECRET_KEY" -H "Content-Type: application/json" -d '{"allowed_origins":["chrome-extension://<extension-id>"]}'
+   ```
+
+**For production (Step 3):** see "Production launch" in the summary sent with this document. Domain, subdomains, webhook URL and redirect URLs are listed there.
