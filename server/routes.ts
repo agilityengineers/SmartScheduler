@@ -52,7 +52,7 @@ import { parseBookingDates, safeParseDate } from './utils/dateUtils';
 import emailTemplateManager, { EmailTemplateType, EmailTemplate } from './utils/emailTemplateManager';
 import { getBaseUrlForDomain } from './utils/domainConfig';
 import { getUniqueUserPath, slugifyName, getCanonicalBookingUrl, resolveUserByPath } from './utils/pathUtils';
-import stripeRoutes from './routes/stripe';
+import { mountStripeRoutes } from './routes/stripe';
 import stripeProductsManagerRoutes from './routes/stripeProductsManager';
 import bookingPathsRoutes from './routes/bookingPaths';
 import adminBookingLinksRoutes from './routes/adminBookingLinks';
@@ -6385,7 +6385,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Sync API
-  app.post('/api/sync', async (req, res) => {
+  app.post('/api/sync', authMiddleware, async (req, res) => {
     try {
       const { calendarType, integrationId } = z.object({
         calendarType: z.enum(['google', 'outlook', 'ical']),
@@ -8373,12 +8373,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // ====== Stripe Integration Routes ======
-  // Guard the admin-only Stripe sub-routes (e.g. grant/revoke free access) with
-  // authentication + admin role. Registered before the main router so it runs
-  // first for /api/stripe/admin/* without affecting other Stripe endpoints.
-  app.use('/api/stripe/admin', authMiddleware, adminOnly);
-  // Use Stripe routes
-  app.use('/api/stripe', stripeRoutes);
+  // POST /api/stripe/webhook is mounted unauthenticated (Stripe-signed); every
+  // other /api/stripe route requires a session, and the router itself enforces
+  // admin-only routes and per-record billing ownership (see billingAccess.ts).
+  mountStripeRoutes(app, authMiddleware);
   // Restrict Stripe Products Manager routes to admin users
   app.use('/api/stripe-manager', authMiddleware, adminOnly, stripeProductsManagerRoutes);
 

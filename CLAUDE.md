@@ -98,6 +98,8 @@ tsx server/tests/<test-file>.ts
    - Support finds who holds a slug and releases it from **Admin → Booking Links** (`server/routes/adminBookingLinks.ts`, audit-logged), or against production with `tsx server/scripts/inspectBookingSlug.ts <slug>` and `tsx server/scripts/releaseBookingSlug.ts <slug> --owner <id|username|email> --confirm`.
    - Checks: `tsx server/tests/bookingSlugScopeTest.ts`.
 
+9. **Stripe routes are authenticated and ownership-checked.** `mountStripeRoutes()` in `server/routes/stripe.ts` mounts `POST /api/stripe/webhook` first and unauthenticated (Stripe-signed, raw body), then everything else behind `authMiddleware`; the router also 401s on its own if mounted without it. Each handler authorizes against `server/utils/billingAccess.ts`: a user owns their own billing, team billing needs that team's `TEAM_MANAGER` or its org's `COMPANY_ADMIN`, org billing needs that org's `COMPANY_ADMIN`, `ADMIN` may act on anything. Derive the owner from the stored subscription/entity row, never the request body, and build Checkout metadata from the authorized target (the webhook trusts it). `validate-config`, `/admin/*` and direct `POST /subscriptions` are admin-only. A new Stripe route needs the same check. Checks: `tsx server/tests/stripeRoutesAuthTest.ts`.
+
 ## Environment Variables
 
 **Required:** `DATABASE_URL`, `SESSION_SECRET`

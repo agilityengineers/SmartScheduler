@@ -1,10 +1,102 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction, RequestHandler, Express } from 'express';
 import { storage } from '../storage';
 import { StripeService, isStripeEnabled } from '../services/stripe';
-import { z } from 'zod';
-import { SubscriptionPlan, SubscriptionStatus } from '@shared/schema';
+import { SubscriptionPlan, SubscriptionStatus, type Subscription } from '@shared/schema';
+import {
+  actorFromRequest,
+  isAdmin,
+  parseId,
+  targetsFromIds,
+  targetFromSubscription,
+  canManageBilling,
+  getStoredCustomerId,
+  setStoredCustomerId,
+  metadataForTarget,
+  type BillingActor,
+  type BillingTarget,
+} from '../utils/billingAccess';
 
 const router = Router();
+
+// Every route on this router acts for a signed-in user. authMiddleware (mounted
+// in front of the router, see mountStripeRoutes) resolves the session; this
+// guard makes the router fail closed if it is ever mounted without it.
+// The webhook is NOT on this router: it is mounted separately, ahead of auth.
+const requireUser = (req: Request, res: Response, next: NextFunction) => {
+  if (!actorFromRequest(req)) {
+    return res.status(401).json({ message: 'Unauthorized: Please log in' });
+  }
+  next();
+};
+
+const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+  const actor = actorFromRequest(req);
+  if (!actor || !isAdmin(actor)) {
+    return res.status(403).json({ message: 'Forbidden: Insufficient permissions' });
+  }
+  next();
+};
+
+router.use(requireUser);
+router.use('/admin', requireAdmin);
+
+/**
+ * Load a subscription by route id and check the caller may act on it. The
+ * owner comes from the stored row, never the request. Sends the error response
+ * and returns null when the caller may not proceed.
+ */
+async function loadAuthorizedSubscription(req: Request, res: Response): Promise<Subscription | null> {
+  const actor = actorFromRequest(req)!;
+  const id = parseId(req.params.id);
+  const subscription = id ? await storage.getSubscription(id) : undefined;
+
+  if (!subscription) {
+    res.status(404).json({ message: 'Subscription not found' });
+    return null;
+  }
+  if (!(await canManageBilling(actor, targetFromSubscription(subscription)))) {
+    res.status(403).json({ message: 'You do not have access to this subscription' });
+    return null;
+  }
+  return subscription;
+}
+
+/**
+ * The billing target a request body names (userId / teamId / organizationId),
+ * defaulting to the caller themselves. Returns null when the caller may not act
+ * on the named target.
+ */
+async function authorizedBodyTarget(actor: BillingActor, body: any): Promise<BillingTarget | null> {
+  const [named] = targetsFromIds(body ?? {});
+  const target = named ?? { kind: 'user' as const, id: actor.userId };
+  return (await canManageBilling(actor, target)) ? target : null;
+}
+
+/**
+ * The Stripe customer to bill for `target`: the one stored on the target's row.
+ * A body-supplied customer id must match it, except for ADMIN, who may act on
+ * any customer. Sends the error response and returns null on failure.
+ */
+async function resolveCustomerForTarget(
+  actor: BillingActor,
+  target: BillingTarget,
+  requestedCustomerId: unknown,
+  res: Response,
+): Promise<string | null> {
+  const stored = await getStoredCustomerId(target);
+  const requested = typeof requestedCustomerId === 'string' && requestedCustomerId ? requestedCustomerId : null;
+
+  if (requested && requested !== stored) {
+    if (isAdmin(actor)) return requested;
+    res.status(403).json({ message: 'You do not have access to this billing account' });
+    return null;
+  }
+  if (!stored) {
+    res.status(400).json({ message: 'No Stripe customer on file; create one first' });
+    return null;
+  }
+  return stored;
+}
 
 // Middleware to check if Stripe is enabled
 const stripeEnabledMiddleware = (req: Request, res: Response, next: Function) => {
@@ -28,7 +120,8 @@ const stripeEnabledMiddleware = (req: Request, res: Response, next: Function) =>
 router.use(stripeEnabledMiddleware);
 
 // Check Stripe API connectivity and configuration 
-router.get('/validate-config', async (req: Request, res: Response) => {
+// Admin-only: it reports key presence and the full price list.
+router.get('/validate-config', requireAdmin, async (req: Request, res: Response) => {
   try {
     // Add publishable key for direct client-side access
     const publishableKey = process.env.STRIPE_PUBLISHABLE_KEY || process.env.STRIPEPUBLISHABLEKEY || '';
@@ -168,32 +261,37 @@ router.get('/validate-config', async (req: Request, res: Response) => {
 // Create a Stripe customer
 router.post('/customers', async (req: Request, res: Response) => {
   try {
-    const { name, email, userId, teamId, organizationId } = req.body;
-    
+    const actor = actorFromRequest(req)!;
+    const { name, email } = req.body;
+
     if (!name || !email) {
       return res.status(400).json({ message: 'Name and email are required' });
     }
-    
-    // Create metadata to associate customer with our system
-    const metadata: any = {};
-    if (userId) metadata.userId = userId;
-    if (teamId) metadata.teamId = teamId;
-    if (organizationId) metadata.organizationId = organizationId;
-    
-    const customer = await StripeService.createCustomer(name, email, metadata);
+
+    // Body-supplied ids the caller does not own are ignored; with none left,
+    // the customer is the caller's own.
+    let target: BillingTarget = { kind: 'user', id: actor.userId };
+    for (const candidate of targetsFromIds(req.body)) {
+      if (await canManageBilling(actor, candidate)) {
+        target = candidate;
+        break;
+      }
+    }
+
+    // Never replace a customer already on file: that would orphan its
+    // subscriptions and payment methods.
+    const existing = await getStoredCustomerId(target);
+    if (existing) {
+      return res.status(200).json({ customerId: existing });
+    }
+
+    const customer = await StripeService.createCustomer(name, email, metadataForTarget(target));
 
     if (!customer) {
       return res.status(500).json({ message: 'Failed to create Stripe customer' });
     }
 
-    // Update the appropriate record with Stripe customer ID
-    if (userId) {
-      await storage.updateUser(userId, { stripeCustomerId: customer.id });
-    } else if (teamId) {
-      await storage.updateTeam(teamId, { stripeCustomerId: customer.id });
-    } else if (organizationId) {
-      await storage.updateOrganization(organizationId, { stripeCustomerId: customer.id });
-    }
+    await setStoredCustomerId(target, customer.id);
 
     res.status(201).json({ customerId: customer.id });
   } catch (error) {
@@ -202,8 +300,11 @@ router.post('/customers', async (req: Request, res: Response) => {
   }
 });
 
-// Create a subscription
-router.post('/subscriptions', async (req: Request, res: Response) => {
+// Create a subscription directly, bypassing Checkout.
+// Admin-only: the body sets trialDays and plan, so any other caller could grant
+// themselves an unpaid trial of any length on any plan. Customers subscribe
+// through POST /checkout, where Stripe collects payment.
+router.post('/subscriptions', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { 
       stripeCustomerId, 
@@ -268,15 +369,11 @@ router.post('/subscriptions', async (req: Request, res: Response) => {
 // Cancel a subscription
 router.post('/subscriptions/:id/cancel', async (req: Request, res: Response) => {
   try {
-    const { id } = req.params;
     const { cancelAtPeriodEnd = true } = req.body;
     
-    // Get the subscription from database
-    const subscription = await storage.getSubscription(parseInt(id, 10));
-    
-    if (!subscription) {
-      return res.status(404).json({ message: 'Subscription not found' });
-    }
+    // Owner is derived from the stored row, not the request
+    const subscription = await loadAuthorizedSubscription(req, res);
+    if (!subscription) return;
     
     if (!subscription.stripeSubscriptionId) {
       return res.status(400).json({ message: 'Subscription has no Stripe subscription ID' });
@@ -305,14 +402,10 @@ router.post('/subscriptions/:id/cancel', async (req: Request, res: Response) => 
 // Reactivate a subscription
 router.post('/subscriptions/:id/reactivate', async (req: Request, res: Response) => {
   try {
-    const { id } = req.params;
     
-    // Get the subscription from database
-    const subscription = await storage.getSubscription(parseInt(id, 10));
-    
-    if (!subscription) {
-      return res.status(404).json({ message: 'Subscription not found' });
-    }
+    // Owner is derived from the stored row, not the request
+    const subscription = await loadAuthorizedSubscription(req, res);
+    if (!subscription) return;
     
     // Only canceled subscriptions (not yet expired) can be reactivated
     if (subscription.status !== SubscriptionStatus.CANCELED) {
@@ -346,19 +439,15 @@ router.post('/subscriptions/:id/reactivate', async (req: Request, res: Response)
 // Update subscription quantity
 router.patch('/subscriptions/:id/quantity', async (req: Request, res: Response) => {
   try {
-    const { id } = req.params;
     const { quantity } = req.body;
     
     if (!quantity || quantity < 1) {
       return res.status(400).json({ message: 'Valid quantity is required' });
     }
     
-    // Get the subscription from database
-    const subscription = await storage.getSubscription(parseInt(id, 10));
-    
-    if (!subscription) {
-      return res.status(404).json({ message: 'Subscription not found' });
-    }
+    // Owner is derived from the stored row, not the request
+    const subscription = await loadAuthorizedSubscription(req, res);
+    if (!subscription) return;
     
     if (!subscription.stripeSubscriptionId) {
       return res.status(400).json({ message: 'Subscription has no Stripe subscription ID' });
@@ -397,10 +486,15 @@ router.patch('/subscriptions/:id/quantity', async (req: Request, res: Response) 
 // Get user subscription
 router.get('/subscriptions/user/:userId', async (req: Request, res: Response) => {
   try {
-    const { userId } = req.params;
+    const id = parseId(req.params.userId);
+    
+    // Check access before the lookup, so outsiders can't probe which ids exist
+    if (!id || !(await canManageBilling(actorFromRequest(req)!, { kind: 'user', id }))) {
+      return res.status(403).json({ message: 'You do not have access to this subscription' });
+    }
     
     // Get subscription from database
-    const subscription = await storage.getUserSubscription(parseInt(userId, 10));
+    const subscription = await storage.getUserSubscription(id);
     
     if (!subscription) {
       return res.status(404).json({ message: 'Subscription not found' });
@@ -416,10 +510,15 @@ router.get('/subscriptions/user/:userId', async (req: Request, res: Response) =>
 // Get team subscription
 router.get('/subscriptions/team/:teamId', async (req: Request, res: Response) => {
   try {
-    const { teamId } = req.params;
+    const id = parseId(req.params.teamId);
+    
+    // Check access before the lookup, so outsiders can't probe which ids exist
+    if (!id || !(await canManageBilling(actorFromRequest(req)!, { kind: 'team', id }))) {
+      return res.status(403).json({ message: 'You do not have access to this subscription' });
+    }
     
     // Get subscription from database
-    const subscription = await storage.getTeamSubscription(parseInt(teamId, 10));
+    const subscription = await storage.getTeamSubscription(id);
     
     if (!subscription) {
       return res.status(404).json({ message: 'Subscription not found' });
@@ -435,10 +534,15 @@ router.get('/subscriptions/team/:teamId', async (req: Request, res: Response) =>
 // Get organization subscription
 router.get('/subscriptions/organization/:organizationId', async (req: Request, res: Response) => {
   try {
-    const { organizationId } = req.params;
+    const id = parseId(req.params.organizationId);
+    
+    // Check access before the lookup, so outsiders can't probe which ids exist
+    if (!id || !(await canManageBilling(actorFromRequest(req)!, { kind: 'organization', id }))) {
+      return res.status(403).json({ message: 'You do not have access to this subscription' });
+    }
     
     // Get subscription from database
-    const subscription = await storage.getOrganizationSubscription(parseInt(organizationId, 10));
+    const subscription = await storage.getOrganizationSubscription(id);
     
     if (!subscription) {
       return res.status(404).json({ message: 'Subscription not found' });
@@ -456,36 +560,40 @@ router.post('/checkout', async (req: Request, res: Response) => {
   try {
     console.log('🔍 Received checkout request with body:', JSON.stringify(req.body, null, 2));
     
-    const { 
-      stripeCustomerId, 
-      priceId, 
+    const actor = actorFromRequest(req)!;
+    const {
+      priceId,
       quantity = 1,
       successUrl,
       cancelUrl,
-      userId,
-      teamId,
-      organizationId
     } = req.body;
-    
-    if (!stripeCustomerId || !priceId || !successUrl || !cancelUrl) {
-      console.error('❌ Missing required fields for checkout:', { 
-        hasCustomerId: !!stripeCustomerId, 
-        hasPriceId: !!priceId, 
-        hasSuccessUrl: !!successUrl, 
-        hasCancelUrl: !!cancelUrl 
+
+    if (!priceId || !successUrl || !cancelUrl) {
+      console.error('❌ Missing required fields for checkout:', {
+        hasPriceId: !!priceId,
+        hasSuccessUrl: !!successUrl,
+        hasCancelUrl: !!cancelUrl
       });
-      
-      return res.status(400).json({ 
-        message: 'Customer ID, price ID, success URL, and cancel URL are required' 
+
+      return res.status(400).json({
+        message: 'Price ID, success URL, and cancel URL are required'
       });
     }
-    
-    // Create metadata to associate checkout with our system
-    const metadata: any = {};
-    if (userId) metadata.userId = userId;
-    if (teamId) metadata.teamId = teamId;
-    if (organizationId) metadata.organizationId = organizationId;
-    
+
+    // Whose subscription this is: the user/team/org the body names (or the
+    // caller), checked against the caller's role and membership.
+    const target = await authorizedBodyTarget(actor, req.body);
+    if (!target) {
+      return res.status(403).json({ message: 'You do not have access to this billing account' });
+    }
+
+    const stripeCustomerId = await resolveCustomerForTarget(actor, target, req.body.stripeCustomerId, res);
+    if (!stripeCustomerId) return;
+
+    // The webhook attaches the resulting subscription to whatever this metadata
+    // names, so it must come from the authorized target, never the raw body.
+    const metadata = metadataForTarget(target);
+
     console.log('🔍 Creating checkout session with params:', {
       stripeCustomerId,
       priceId,
@@ -534,14 +642,25 @@ router.post('/checkout', async (req: Request, res: Response) => {
 // Create a billing portal session
 router.post('/billing-portal', async (req: Request, res: Response) => {
   try {
-    const { stripeCustomerId, returnUrl } = req.body;
-    
-    if (!stripeCustomerId || !returnUrl) {
-      return res.status(400).json({ 
-        message: 'Customer ID and return URL are required' 
+    const actor = actorFromRequest(req)!;
+    const { returnUrl } = req.body;
+
+    if (!returnUrl) {
+      return res.status(400).json({
+        message: 'Return URL is required'
       });
     }
-    
+
+    // The portal exposes the customer's invoices and payment methods, so the
+    // customer must belong to a target the caller may manage.
+    const target = await authorizedBodyTarget(actor, req.body);
+    if (!target) {
+      return res.status(403).json({ message: 'You do not have access to this billing account' });
+    }
+
+    const stripeCustomerId = await resolveCustomerForTarget(actor, target, req.body.stripeCustomerId, res);
+    if (!stripeCustomerId) return;
+
     const session = await StripeService.createBillingPortalSession(
       stripeCustomerId,
       returnUrl
@@ -657,8 +776,14 @@ router.post('/admin/revoke-free-access/:userId', async (req: Request, res: Respo
   }
 });
 
-// Webhook endpoint for Stripe events
-router.post('/webhook', async (req: Request, res: Response) => {
+// Webhook endpoint for Stripe events.
+// Deliberately NOT on the authenticated router: Stripe calls it with no
+// session, and the signature check below is its authentication.
+export const stripeWebhookHandler = async (req: Request, res: Response) => {
+  if (!isStripeEnabled) {
+    return res.status(503).json({ message: 'Stripe integration is disabled' });
+  }
+
   const signature = req.headers['stripe-signature'] as string;
   
   if (!signature) {
@@ -691,6 +816,16 @@ router.post('/webhook', async (req: Request, res: Response) => {
     console.error('❌ Error handling webhook:', error);
     res.status(500).json({ message: 'Failed to handle webhook' });
   }
-});
+};
+
+/**
+ * Mount the Stripe API. The webhook goes first and unauthenticated (Stripe
+ * signs it); everything else sits behind `authenticate`, which must populate
+ * req.userId / userRole / teamId / organizationId as authMiddleware does.
+ */
+export function mountStripeRoutes(app: Express, authenticate: RequestHandler): void {
+  app.post('/api/stripe/webhook', stripeWebhookHandler);
+  app.use('/api/stripe', authenticate, router);
+}
 
 export default router;
