@@ -82,6 +82,8 @@ import customBookingDomainRoutes from './routes/customBookingDomains';
 import { db, pool } from './db';
 import { authMiddleware as clerkAuthMiddleware, resolveRequestUser } from './auth/clerkAuth';
 import { oauthCallbackIdentity, withSignedState } from './auth/oauthState';
+import { setSuperAdmin, deleteClerkUser, inviteToSignUp, createSignInTicket } from './auth/clerkAdmin';
+import { deactivateDeletedClerkUser } from './auth/clerkUserSync';
 import { eq, and, lt, gt, gte, lte } from 'drizzle-orm';
 import { StripeService, STRIPE_PRICES } from './services/stripe';
 import { 
@@ -463,52 +465,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: 'User does not have an email address' });
       }
 
-      // Import password generator
-      const { generateSimplePassword } = await import('./utils/passwordGenerator');
-
-      // Generate new password
-      const newPassword = generateSimplePassword(8);
-      const hashedPassword = await hash(newPassword);
-
-      // Update user's password and set forcePasswordChange
-      const updatedUser = await storage.updateUser(user.id, {
-        password: hashedPassword,
-        forcePasswordChange: true,
-        emailVerified: true
-      });
-
-      if (!updatedUser) {
-        return res.status(500).json({ message: 'Failed to update user password' });
-      }
-
-      // Send credentials email
-      const baseUrl = getBaseUrlForDomain();
-      const loginLink = `${baseUrl}/login`;
-
-      const emailResult = await emailService.sendAccountCredentialsEmail(
-        user.email,
-        user.username,
-        newPassword,
-        loginLink
-      );
-
-      if (emailResult.success) {
-        console.log(`✅ Credentials resent to user: ${user.email}`);
-        res.json({
-          message: 'Credentials sent successfully',
-          email: user.email
-        });
-      } else {
-        // Password was already updated, so we need to inform admin
-        console.error(`⚠️ Password updated but failed to send email to ${user.email}`);
-        res.status(500).json({
-          message: 'Password was reset but email failed to send. Please try again or manually provide credentials.',
-          error: emailResult.error?.message
+      // Passwords are Clerk's now. Someone who already has a sign-in resets it
+      // themselves from the sign-in page ("Forgot password?"). Someone who
+      // hasn't signed up yet gets a fresh Clerk invitation.
+      if (user.clerkUserId) {
+        return res.status(409).json({
+          message: 'This person already has a sign-in. They can reset their password from the sign-in page.',
         });
       }
+      try {
+        await inviteToSignUp(user.email, `${getBaseUrlForDomain()}/sign-up`);
+      } catch (error) {
+        return res.status(502).json({ message: (error as Error).message });
+      }
+      res.json({ success: true, message: `Invitation sent to ${user.email}`, invitationSent: true });
     } catch (error) {
-      console.error('Error resending credentials:', error);
-      res.status(500).json({ message: 'Error resending credentials', error: (error as Error).message });
+      console.error('Error resending invitation:', error);
+      res.status(500).json({ message: 'Error resending invitation' });
     }
   });
 
@@ -1202,9 +1175,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: 'User not found' });
       }
       
-      // Return user without sensitive information
+      // Return user without sensitive information. `role` is the role the
+      // server enforces (super-admin only via Clerk metadata), so the UI never
+      // shows controls the API would refuse.
       const { password, ...userWithoutPassword } = user;
-      res.json(userWithoutPassword);
+      res.json({ ...userWithoutPassword, role: req.userRole });
     } catch (error) {
       console.error("[API /api/users/current] Error:", error);
       res.status(500).json({ message: 'Error fetching current user', error: (error as Error).message });
@@ -1281,36 +1256,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // - /api/get-session-test (exposed session data without authentication)
   // - /api/fix-user-role (allowed anyone to change user roles without authentication)
 
+  // Admin creates an account ahead of time. There is no password: the person
+  // creates their own sign-in through Clerk, and because their email is
+  // verified there, they are linked to this row (same company, team and role).
   app.post('/api/users', adminOnly, async (req, res) => {
     try {
-      const { passwordMode, sendWelcomeEmail, ...bodyData } = req.body;
-
-      // Import password generator
-      const { generateSimplePassword } = await import('./utils/passwordGenerator');
-
-      // Handle password based on mode
-      let plainPassword: string;
-      if (passwordMode === 'auto-generate') {
-        plainPassword = generateSimplePassword(8);
-      } else {
-        // Manual mode - password is required
-        if (!bodyData.password) {
-          return res.status(400).json({ message: 'Password is required when using manual password mode' });
-        }
-        plainPassword = bodyData.password;
-      }
-
-      // Hash the password before storing
-      const hashedPassword = await hash(plainPassword);
-      bodyData.password = hashedPassword;
-
-      // If sending welcome email, set forcePasswordChange to true
-      if (sendWelcomeEmail) {
-        bodyData.forcePasswordChange = true;
-        bodyData.emailVerified = true; // Admin-created users with email are verified
-      }
-
-      const userData = insertUserSchema.parse(bodyData);
+      const { passwordMode: _passwordMode, sendWelcomeEmail, password: _password, ...bodyData } = req.body;
+      const userData = insertUserSchema.parse({ ...bodyData, password: null, emailVerified: false, forcePasswordChange: false });
 
       // Check if username or email already exists
       const existingUsername = await storage.getUserByUsername(userData.username);
@@ -1318,30 +1270,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: 'Username already exists' });
       }
 
-      const existingEmail = await storage.getUserByEmail(userData.email);
+      const existingEmail = await storage.getUserByEmailInsensitive(userData.email);
       if (existingEmail) {
         return res.status(400).json({ message: 'Email already exists' });
       }
 
-      // Create the user
       const user = await storage.createUser(userData);
 
-      // Send welcome email with credentials if requested
+      // Invite them to create their sign-in (Clerk sends the email).
+      let emailSent = false;
+      let emailError: string | undefined;
       if (sendWelcomeEmail && user.email) {
-        const baseUrl = getBaseUrlForDomain();
-        const loginLink = `${baseUrl}/login`;
-
         try {
-          await emailService.sendAccountCredentialsEmail(
-            user.email,
-            user.username,
-            plainPassword,
-            loginLink
-          );
-          console.log(`✅ Account credentials email sent to ${user.email}`);
-        } catch (emailError) {
-          console.error(`⚠️ Failed to send account credentials email to ${user.email}:`, emailError);
-          // Don't fail user creation if email fails
+          await inviteToSignUp(user.email, `${getBaseUrlForDomain()}/sign-up`);
+          emailSent = true;
+        } catch (error) {
+          emailError = (error as Error).message;
+          console.error(`⚠️ Clerk invitation to ${user.email} failed:`, error);
         }
       }
 
@@ -1352,7 +1297,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         role: user.role,
         organizationId: user.organizationId,
         teamId: user.teamId,
-        emailSent: sendWelcomeEmail || false
+        emailSent,
+        ...(emailError ? { emailError } : {}),
       });
     } catch (error) {
       res.status(400).json({ message: 'Invalid user data', error: (error as Error).message });
@@ -1374,7 +1320,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: 'User not found' });
       }
       
-      res.json(user);
+      const { password: _password, ...safeUser } = user;
+      res.json(safeUser);
     } catch (error) {
       res.status(500).json({ message: 'Error fetching user', error: (error as Error).message });
     }
@@ -1471,18 +1418,48 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
+      // Clerk owns the email address (and its verification) of a linked account;
+      // it reaches us through the user.updated webhook. Only accounts not yet
+      // linked to Clerk (e.g. pre-created by an admin) take an email here.
+      if (user.clerkUserId) {
+        if (updateData.email !== undefined && String(updateData.email).toLowerCase() !== user.email.toLowerCase()) {
+          return res.status(400).json({ message: 'Change your email address under Account & Security on your profile.' });
+        }
+        delete updateData.email;
+        delete updateData.emailVerified;
+      }
+
       // Check if email is being updated and if it's already in use
       if (updateData.email && updateData.email !== user.email) {
-        const existingEmail = await storage.getUserByEmail(updateData.email);
+        const existingEmail = await storage.getUserByEmailInsensitive(updateData.email);
         if (existingEmail) {
           return res.status(400).json({ message: 'Email already in use' });
         }
       }
 
+      // Super-admin lives in Clerk publicMetadata (that is what the server
+      // enforces). Write it there first, so the two can't disagree; accounts
+      // not yet in Clerk get it carried over by the migration script.
+      if (isAdmin && updateData.role !== undefined && user.clerkUserId) {
+        const grant = updateData.role === UserRole.ADMIN;
+        const had = user.role === UserRole.ADMIN;
+        if (grant !== had) {
+          try {
+            await setSuperAdmin(user.clerkUserId, grant);
+          } catch (error) {
+            return res.status(502).json({ message: (error as Error).message });
+          }
+        }
+      }
+
       // Update the user
       const updatedUser = await storage.updateUser(userId, updateData);
+      if (!updatedUser) {
+        return res.status(404).json({ message: 'User not found' });
+      }
 
-      res.json(updatedUser);
+      const { password: _password, ...safeUser } = updatedUser;
+      res.json(safeUser);
     } catch (error) {
       res.status(500).json({ message: 'Error updating user', error: (error as Error).message });
     }
@@ -1533,7 +1510,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
       
-      // Delete the user
+      // A Clerk-linked account must be deleted in Clerk too, or the person
+      // could still sign in (and would just get a fresh account). That is a
+      // soft delete here, matching the user.deleted webhook: bookings and the
+      // row are kept, public pages stop, calendar tokens are erased.
+      if (user.clerkUserId) {
+        try {
+          await deleteClerkUser(user.clerkUserId);
+        } catch (error) {
+          return res.status(502).json({ message: (error as Error).message });
+        }
+        await deactivateDeletedClerkUser(user.clerkUserId);
+        return res.json({ message: 'User deleted successfully', deactivated: true });
+      }
+
+      // Not linked to Clerk yet (e.g. pre-created by an admin and never signed in).
       const success = await storage.deleteUser(userId);
       
       if (!success) {

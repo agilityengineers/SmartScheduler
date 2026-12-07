@@ -16,8 +16,8 @@ import { storage } from '../storage';
 import { UserRole, SubscriptionPlan, SubscriptionStatus, type User } from '@shared/schema';
 import { StripeService, STRIPE_PRICES } from '../services/stripe';
 
-/** The value of publicMetadata.role that marks a super-admin. Only our server can write publicMetadata. */
-export const SUPER_ADMIN_ROLE = 'super_admin';
+import { SUPER_ADMIN_ROLE, isSuperAdmin } from './roles';
+export { SUPER_ADMIN_ROLE, isSuperAdmin };
 
 /** What we need from a Clerk user, normalised from the webhook JSON or the Backend API object. */
 export interface ClerkIdentity {
@@ -94,10 +94,6 @@ export function identityFromSessionClaims(clerkUserId: string, claims: Record<st
   };
 }
 
-export function isSuperAdmin(publicMetadata: Record<string, unknown> | null | undefined): boolean {
-  return publicMetadata?.role === SUPER_ADMIN_ROLE;
-}
-
 /**
  * Find the user row for this Clerk identity, linking or creating one if needed.
  *
@@ -165,6 +161,19 @@ async function attach(user: User, identity: ClerkIdentity, opts: { reactivate?: 
   if (!user.lastName && identity.lastName) update.lastName = identity.lastName;
   if (!user.profilePicture && identity.imageUrl) update.profilePicture = identity.imageUrl;
   if (isSuperAdmin(identity.publicMetadata) && user.role !== UserRole.ADMIN) update.role = UserRole.ADMIN;
+  if (user.role === UserRole.ADMIN && !isSuperAdmin(identity.publicMetadata)) {
+    // A super-admin from before Clerk, signing in before the migration script
+    // has run for them: carry the role into Clerk metadata (what the server
+    // enforces). Verified ownership of the account's email got us here. Until
+    // their session token refreshes (about a minute) they act as a normal user.
+    try {
+      const { setSuperAdmin } = await import('./clerkAdmin');
+      await setSuperAdmin(identity.clerkUserId, true);
+      console.log(`[clerk] carried super-admin for users.id ${user.id} into Clerk metadata`);
+    } catch (error) {
+      console.error(`[clerk] could not carry super-admin for users.id ${user.id} into Clerk; run the migration script:`, (error as Error).message);
+    }
+  }
   const updated = await storage.updateUser(user.id, update);
   console.log(`[clerk] linked users.id ${user.id} to ${identity.clerkUserId}${opts.reactivate ? ' (reactivated)' : ''}`);
   return updated ?? { ...user, ...update };
@@ -247,7 +256,7 @@ async function createUserFromClerk(identity: ClerkIdentity): Promise<User> {
  * Never touches organization_id, team_id, role (except super-admin mirroring),
  * or anything calendar-related.
  */
-export async function syncProfileFromClerk(user: User, identity: ClerkIdentity): Promise<User> {
+export async function syncProfileFromClerk(user: User, identity: ClerkIdentity, opts: { mirrorSuperAdmin?: boolean } = { mirrorSuperAdmin: true }): Promise<User> {
   const update: Partial<User> = {};
   if (identity.email && identity.emailVerified && identity.email !== user.email.toLowerCase()) {
     const clash = await storage.getUserByEmailInsensitive(identity.email);
@@ -259,7 +268,7 @@ export async function syncProfileFromClerk(user: User, identity: ClerkIdentity):
   if (identity.imageUrl && identity.imageUrl !== user.profilePicture) update.profilePicture = identity.imageUrl;
   const superAdmin = isSuperAdmin(identity.publicMetadata);
   if (superAdmin && user.role !== UserRole.ADMIN) update.role = UserRole.ADMIN;
-  if (!superAdmin && user.role === UserRole.ADMIN) {
+  if (opts.mirrorSuperAdmin && !superAdmin && user.role === UserRole.ADMIN) {
     // Clerk metadata is the source of truth for super-admin. Demote the mirror
     // to a plain user; company roles are separate and unaffected.
     update.role = UserRole.USER;

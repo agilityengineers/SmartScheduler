@@ -66,7 +66,13 @@ export async function handleClerkEvent(evt: { type: string; data: any }): Promis
         console.error(`[clerk-webhook] ${evt.type} ${identity.clerkUserId}: ${outcome.reason}`);
         return `conflict: ${outcome.reason}`;
       }
-      await syncProfileFromClerk(outcome.user, identity);
+      // Demote a super-admin mirror only on an update to an account that was
+      // already linked. On first link, linkOrProvisionUser may just have
+      // carried a pre-Clerk super-admin into Clerk, and this event still holds
+      // the metadata from before that.
+      await syncProfileFromClerk(outcome.user, identity, {
+        mirrorSuperAdmin: evt.type === 'user.updated' && outcome.via === 'clerk_id',
+      });
       return `${outcome.via} users.id ${outcome.user.id}`;
     }
     case 'user.deleted': {
